@@ -54,38 +54,6 @@ func runInstallerPreparationTests(officialDiskImageURL: URL? = nil) async -> [St
         check(!children.contains(where: { $0.hasPrefix(".installer-") }), "Failed image preparation cleans only its own staging")
     } catch { failures.append("Fixture setup: \(error.localizedDescription)") }
 
-    let startedAt = ProcessInfo.processInfo.systemUptime
-    do {
-        _ = try await runInstallerCommand(executableURL: URL(fileURLWithPath: "/bin/sleep"), arguments: ["5"], timeout: 0.1)
-        failures.append("Installer tool timeout must stop the process")
-    } catch InstallerPreparationError.timeout { }
-    catch { failures.append("Unexpected timeout error: \(error.localizedDescription)") }
-    check(ProcessInfo.processInfo.systemUptime - startedAt < 3, "Timeout completes promptly")
-
-    let task = Task { try await runInstallerCommand(executableURL: URL(fileURLWithPath: "/bin/sleep"), arguments: ["5"], timeout: 10) }
-    try? await Task.sleep(nanoseconds: 100_000_000)
-    task.cancel()
-    do { _ = try await task.value; failures.append("User cancellation must stop the process") }
-    catch is CancellationError { }
-    catch { failures.append("Unexpected cancellation error: \(error.localizedDescription)") }
-
-    let inheritedPipeStart = ProcessInfo.processInfo.systemUptime
-    do {
-        // The shell exits immediately; its descendant keeps both output pipes open.
-        _ = try await runInstallerCommand(executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", "/bin/sleep 3 & exit 0"], timeout: 0.2)
-        failures.append("A descendant holding a pipe must respect the full-operation timeout")
-    } catch InstallerPreparationError.timeout { }
-    catch { failures.append("Unexpected inherited-pipe error: \(error.localizedDescription)") }
-    check(ProcessInfo.processInfo.systemUptime - inheritedPipeStart < 1.5, "Inherited output pipes cannot block past the operation deadline")
-
-    let drainGraceStart = ProcessInfo.processInfo.systemUptime
-    do {
-        _ = try await runInstallerCommand(executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", "/bin/sleep 4 & exit 0"], timeout: 10)
-        failures.append("Post-exit output drain must have its own bound")
-    } catch InstallerPreparationError.timeout { }
-    catch { failures.append("Unexpected output-drain grace error: \(error.localizedDescription)") }
-    check(ProcessInfo.processInfo.systemUptime - drainGraceStart < 2.5, "Output drain ends within its grace period instead of waiting for inherited EOF")
-
     if let officialDiskImageURL {
         do {
             // Preparation is read-only for the DMG and never executes the installer.

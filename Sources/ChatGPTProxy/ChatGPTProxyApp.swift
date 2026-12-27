@@ -15,7 +15,7 @@ struct ChatGPTProxyApp: App {
             .commands {
                 CommandGroup(replacing: .newItem) { }
                 CommandGroup(replacing: .appSettings) {
-                    Button("设置…") { appDelegate.showSettings() }.keyboardShortcut(",", modifiers: .command)
+                    Button("设置…") { appDelegate.showPage(.settings) }.keyboardShortcut(",", modifiers: .command)
                 }
                 CommandGroup(after: .sidebar) {
                     Button("切换侧栏") { appDelegate.model.showsSidebar.toggle() }

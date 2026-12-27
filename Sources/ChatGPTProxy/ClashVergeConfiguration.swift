@@ -20,18 +20,33 @@ enum ClashVergeConfigurationError: LocalizedError {
 // Only edit the top-level scalar settings emitted by Verge, preserving subscriptions and all other YAML text.
 struct VergeScalarDocument {
     private var lines: [String]
+    private let prefix: String
+    private let newline: String
+    private let hasFinalNewline: Bool
 
     init(_ data: Data) throws {
-        guard let text = String(data: data, encoding: .utf8), !text.contains("\r"),
-              !text.contains("\0"), !text.hasPrefix("{"), !text.hasPrefix("[") else {
+        guard var text = configurationText(data), !text.contains("\0") else {
             throw ClashVergeConfigurationError.unsupported
         }
-        lines = text.components(separatedBy: "\n")
+        prefix = text.hasPrefix("\u{feff}") ? "\u{feff}" : ""
+        if !prefix.isEmpty { text.removeFirst() }
+        newline = text.contains("\r\n") ? "\r\n" : "\n"
+        hasFinalNewline = text.hasSuffix(newline)
+        lines = text.components(separatedBy: newline)
         if lines.last == "" { lines.removeLast() }
+        var hasTopLevelKey = false
         var acceptsSequence = false
         for line in lines {
-            if line.isEmpty || line.hasPrefix("#") || line.first?.isWhitespace == true { continue }
+            guard !line.contains(where: \.isNewline) else { throw ClashVergeConfigurationError.unsupported }
+            let content = line.drop(while: \.isWhitespace)
+            if content.isEmpty || content.first == "#" { continue }
+            if content.startIndex != line.startIndex {
+                // An indented root is not a child: appending our own keys would corrupt its mapping.
+                guard hasTopLevelKey else { throw ClashVergeConfigurationError.unsupported }
+                continue
+            }
             if let key = line.range(of: "^[a-zA-Z0-9_-]+:", options: .regularExpression) {
+                hasTopLevelKey = true
                 let value = line[key.upperBound...].trimmingCharacters(in: .whitespaces)
                 acceptsSequence = value.isEmpty || value.hasPrefix("#")
             } else if !line.hasPrefix("- ") || !acceptsSequence {
@@ -90,8 +105,9 @@ struct VergeScalarDocument {
             }
             throw ClashVergeConfigurationError.unsupported
         }
-        guard !"|>&*!{[".contains(raw.first!) else { throw ClashVergeConfigurationError.unsupported }
-        let value = raw.components(separatedBy: " #").first!.trimmingCharacters(in: .whitespaces)
+        guard let first = raw.first, !"|>&*!{[".contains(first) else { throw ClashVergeConfigurationError.unsupported }
+        let end = raw.range(of: "[ \t]#", options: .regularExpression)?.lowerBound ?? raw.endIndex
+        let value = raw[..<end].trimmingCharacters(in: .whitespaces)
         guard !value.contains(": ") else { throw ClashVergeConfigurationError.unsupported }
         return value == "null" || value == "~" ? nil : value
     }
@@ -101,7 +117,7 @@ struct VergeScalarDocument {
         else { lines.append(key + ": " + literal) }
     }
 
-    var data: Data { Data((lines.joined(separator: "\n") + "\n").utf8) }
+    var data: Data { Data((prefix + lines.joined(separator: newline) + (hasFinalNewline ? newline : "")).utf8) }
 }
 
 struct ClashVergeConfiguration {

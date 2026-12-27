@@ -88,6 +88,9 @@ func runCompatibilityTests() -> [String] {
         try fileManager.createSymbolicLink(at: executableURL, withDestinationURL: sibling)
         check(discoverChatGPTInstallation(candidateURLs: [applicationURL], host: host) == nil, "A linked executable outside the app cannot pass restart preflight")
         try fileManager.removeItem(at: executableURL)
+        try fileManager.createDirectory(at: executableURL, withIntermediateDirectories: false)
+        check(discoverChatGPTInstallation(candidateURLs: [applicationURL], host: host) == nil, "A searchable directory is not an executable client")
+        try fileManager.removeItem(at: executableURL)
         try fileManager.moveItem(at: sibling, to: executableURL)
 
         info["CFBundleShortVersionString"] = "2.0"

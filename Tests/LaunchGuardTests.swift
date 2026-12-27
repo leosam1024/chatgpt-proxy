@@ -79,6 +79,14 @@ func runLaunchGuardTests() async throws {
         try requireGuard(launchProxyArguments(["ChatGPT"] + options) == .unknown, "Ambiguous proxy options must not terminate: \(options)")
     }
     try requireGuard(launchProxyArguments(["ChatGPT", "--", "--proxy-server=127.0.0.1:7890"]) == .missing, "Positional text is not a proxy switch")
+    let endpoint = "127.0.0.1:7890"
+    let rules = ["localhost", "*.example.org"]
+    let flags = chatGPTProxyArguments(endpoint: endpoint, bypass: rules)
+    let running = proxyLaunchFlags(["ChatGPT", "-psn_1"] + flags + ["--", "--proxy-server=ignored"])
+    try requireGuard(ProxyApplicationState(arguments: [running], endpoint: endpoint, bypass: rules) == .applied, "Compare only ChatGPT launch switches, not other arguments")
+    try requireGuard(ProxyApplicationState(arguments: [running], endpoint: endpoint, bypass: ["localhost"]) == .pending, "A rule change needs a restart even if the proxy is unchanged")
+    try requireGuard(ProxyApplicationState(arguments: [running], endpoint: "127.0.0.1:7897", bypass: rules) == .pending, "A new port needs a restart")
+    try requireGuard(ProxyApplicationState(arguments: [running, nil], endpoint: endpoint, bypass: rules) == .unknown, "Never claim all clients applied the proxy if one is unreadable")
     var count: Int32 = 2
     var bytes = withUnsafeBytes(of: &count) { Array($0) }
     bytes += Array("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT\0\0ChatGPT\0--proxy-server=127.0.0.1:7890\0SECRET=not-an-argument\0".utf8)
@@ -94,6 +102,10 @@ func runLaunchGuardTests() async throws {
         try requireGuard(launchGuardTUNEnabled(Data(json.utf8)) == nil, "Malformed TUN state must be unknown")
     }
     let controller = try GuardTestController(body: #"{"tun":{"enable":false}}"#)
+    for invalid in ["a\r\nb", "a\u{0}b"] {
+        let result = await queryLaunchGuardTUN(controller: "http://127.0.0.1:\(controller.port)", secret: invalid)
+        try requireGuard(result == .failure(.invalidSecret), "Control characters never reach an HTTP header")
+    }
     let enabled = await queryLaunchGuardTUN(controller: "http://127.0.0.1:\(controller.port)", secret: "test-only")
     controller.finish()
     try requireGuard(enabled == .success(false), "Live local controller false response must be recognized")
@@ -138,6 +150,10 @@ func runLaunchGuardTests() async throws {
     let missingState = await queryLaunchGuardTUN(controller: "http://127.0.0.1:\(malformed.port)", secret: "")
     malformed.finish()
     try requireGuard(missingState == .failure(.invalidResponse), "Missing TUN state is not a network failure")
+    let oversized = try GuardTestController(body: #"{"tun":{"enable":false}}"# + String(repeating: " ", count: 1024 * 1024))
+    let oversizedState = await queryLaunchGuardTUN(controller: "http://127.0.0.1:\(oversized.port)", secret: "")
+    oversized.finish()
+    try requireGuard(oversizedState == .failure(.invalidResponse), "An oversized response cannot trigger a client exit")
     let stalled = try GuardTestController(stall: true)
     let start = Date()
     let timedOut = await queryLaunchGuardTUN(controller: "http://127.0.0.1:\(stalled.port)", secret: "")

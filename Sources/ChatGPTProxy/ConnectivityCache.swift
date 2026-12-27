@@ -1,9 +1,10 @@
 import Foundation
 
 /// A single current proxy's website result; changing settings must explicitly invalidate it.
-/// Both successful and failed checks are reusable for less than five minutes.
+/// Successful checks last five minutes; failures only delay a retry briefly.
 struct ConnectivityCache: Sendable {
     static let validityInterval: TimeInterval = 300
+    static let failureValidityInterval: TimeInterval = 15
 
     private struct Entry: Sendable {
         let host: String
@@ -26,7 +27,8 @@ struct ConnectivityCache: Sendable {
         guard let entry = matchingEntry(host: host, port: port) else { return nil }
         let age = now.timeIntervalSince(entry.checkedAt)
         // A clock adjustment into the past must not extend a stale entry's lifetime.
-        guard age >= 0, age < Self.validityInterval else { return nil }
+        let lifetime = entry.result.isReachable ? Self.validityInterval : Self.failureValidityInterval
+        guard age >= 0, age < lifetime else { return nil }
         return entry.result
     }
 

@@ -4,10 +4,13 @@ import Network
 struct ExitIP: Sendable {
     let address: String
     let location: String
+    let addressBytes: Data
 
     init?(_ data: Data) {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let ip = object["ip"] as? String, IPv4Address(ip) != nil || IPv6Address(ip) != nil else { return nil }
+              let ip = object["ip"] as? String, !ip.utf8.contains(0),
+              let bytes = IPv4Address(ip)?.rawValue ?? IPv6Address(ip)?.rawValue else { return nil }
+        addressBytes = bytes
         address = ip
         var country = (object["country_code"] ?? object["country"]) as? String
         if let code = country, code.count == 2 {
@@ -52,6 +55,7 @@ enum ExitIPResult: Sendable {
         for (index, url) in sources.enumerated() {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0, !Task.isCancelled else { break }
+            guard let host = url.host else { failure = "查询地址无效"; continue }
             // Reserve time for the remaining sources within one deadline per route.
             let timeout = index == sources.count - 1 ? remaining : min(1.5, remaining * 0.6)
             configuration.timeoutIntervalForRequest = timeout
@@ -59,11 +63,10 @@ enum ExitIPResult: Sendable {
             let session = URLSession(configuration: configuration)
             defer { session.invalidateAndCancel() }
             do {
-                let (data, response) = try await session.data(from: url, delegate: NoRedirectDelegate())
-                guard let response = response as? HTTPURLResponse else { failure = "无法读取响应"; continue }
+                let (data, response) = try await session.metadata(for: URLRequest(url: url), delegate: NoRedirectDelegate())
                 guard response.statusCode == 200 else { failure = "HTTP \(response.statusCode)"; continue }
                 guard let value = ExitIP(data) else { failure = "未返回有效 IP"; continue }
-                return .success(value, source: url.host!)
+                return .success(value, source: host)
             } catch let error as URLError where error.code == .timedOut {
                 failure = "查询超时"
             } catch {
@@ -82,8 +85,8 @@ struct ExitIPReport: Sendable {
     var summary: String {
         switch (direct, proxy) {
         case let (.success(a, _), .success(b, _)):
-            if a.address.contains(":") != b.address.contains(":") { return "IPv4 / IPv6 不可直接比较" }
-            return a.address == b.address ? "IP 相同" : "IP 不同"
+            if a.addressBytes.count != b.addressBytes.count { return "IPv4 / IPv6 不可直接比较" }
+            return a.addressBytes == b.addressBytes ? "IP 相同" : "IP 不同"
         case (.failure, .failure): return "查询失败"
         default: return "部分成功"
         }

@@ -38,7 +38,7 @@ private func boundProbeSocket() throws -> (descriptor: Int32, port: Int) {
 }
 
 private final class LocalProbeProxy: @unchecked Sendable {
-    enum BodyMode { case complete, stalled, truncated }
+    enum BodyMode { case complete, stalled, truncated, streamed }
     let port: Int
     var url: URL { URL(string: "http://127.0.0.1:\(port)/")! }
     private let listener: Int32
@@ -123,7 +123,9 @@ private final class LocalProbeProxy: @unchecked Sendable {
         recordedRequest = String(data: received, encoding: .utf8)
         lock.unlock()
         if let responseStatus {
-            let response = Data("HTTP/1.1 \(responseStatus) Test\r\nContent-Length: \(bodyMode == .complete ? body.utf8.count : 100)\r\nConnection: close\r\n\r\n\(bodyMode == .complete ? body : "x")".utf8)
+            let content = bodyMode == .complete || bodyMode == .streamed ? body : "x"
+            let length = bodyMode == .streamed ? "" : "Content-Length: \(bodyMode == .complete ? body.utf8.count : 100)\r\n"
+            let response = Data("HTTP/1.1 \(responseStatus) Test\r\n\(length)Connection: close\r\n\r\n\(content)".utf8)
             response.withUnsafeBytes { buffer in
                 guard let base = buffer.baseAddress else { return }
                 var sent = 0
@@ -159,8 +161,27 @@ private func waitForProxyRequest(_ proxy: LocalProbeProxy) async throws {
 // environment, then restores both values exactly. Requests stay on loopback.
 func runProbeTests() async throws {
     do {
+        let refused = interpretedHTTPProbe(fields: ["000", "000", "0", "", "0", "0"], exitCode: 7, cancelled: false, isDirect: false, usesTLS: true, elapsed: 0.01)
+        try requireProbe(!refused.connectionEstablished && refused.diagnostics.first?.state == .failed, "A refused proxy connection must not claim a reachable port")
+        let pending = interpretedHTTPProbe(fields: ["000", "000", "0", "127.0.0.1", "0.001", "0"], exitCode: 28, cancelled: false, isDirect: false, usesTLS: true, elapsed: 3)
+        try requireProbe(pending.connectionEstablished && pending.diagnostics[1].state == .unknown && pending.diagnostics[1].detail.contains("无法确认"), "TCP success alone cannot identify a tunnel timeout's cause")
+        let tls = interpretedHTTPProbe(fields: ["000", "200", "0", "127.0.0.1", "0.001", "0"], exitCode: 60, cancelled: false, isDirect: false, usesTLS: true, elapsed: 0.05)
+        try requireProbe(tls.connectionEstablished && tls.connectStatusCode == 200 && tls.diagnostics[1].state == .passed && tls.diagnostics[2].state == .failed && tls.statusCode == nil, "Successful CONNECT followed by certificate failure must be separate from target HTTP")
+        let denied = interpretedHTTPProbe(fields: ["502", "502", "0", "127.0.0.1", "0.001", "0"], exitCode: 56, cancelled: false, isDirect: false, usesTLS: true, elapsed: 0.05)
+        try requireProbe(!denied.isReachable && denied.connectionEstablished && denied.statusCode == nil && denied.connectStatusCode == 502 && denied.diagnostics[1].state == .failed, "A proxy-generated CONNECT failure must not become a target HTTP response")
+    }
+    do {
+        let target = try LocalProbeProxy(status: 401)
+        defer { target.stop() }
+        let rawURL = "http://127.0.0.1:\(target.port)/v1/models?api_key=must-not-be-sent&token=private-token"
+        let provider = providerEndpoint(in: "[model_providers.private]\nbase_url='\(rawURL)'\n")!
+        let result = await probeHTTPService(route: .direct, url: provider.url)
+        try requireProbe(target.request?.hasPrefix("GET /v1/models HTTP/") == true && target.request?.contains("must-not-be-sent") == false && target.request?.contains("private-token") == false, "Automatic provider probes must send only the query-free URL")
+        try requireProbe(result.isReachable && result.statusCode == 401 && !result.summary.contains("private-token"), "A login-required endpoint remains network-reachable without leaking query values")
+    }
+    do {
         let proxy = try LocalProbeProxy(status: 403)
-        let limited = try LocalProbeProxy(status: 429)
+        let limited = try LocalProbeProxy(status: 429, bodyMode: .stalled)
         let malformed = try LocalProbeProxy(status: 200, body: #"{"ip":"not-an-ip"}"#)
         let target = try LocalProbeProxy(status: 200, body: #"{"ip":"2001:db8::7","country_code":"CN","region":"Beijing","city":"Beijing"}"#)
         let unused = try LocalProbeProxy(status: 200)
@@ -172,9 +193,23 @@ func runProbeTests() async throws {
         guard case let .success(ip, _) = result else { throw NSError(domain: "Expected a valid fallback IP", code: 1) }
         let country = Locale(identifier: "zh_Hans_CN").localizedString(forRegionCode: "CN")!
         try requireProbe(ip.address == "2001:db8::7" && ip.location == "\(country) · Beijing", "Show the IPv6 address, country and distinct regions")
+        let sameIP = ExitIP(Data(#"{"ip":"2001:0db8:0000:0000:0000:0000:0000:0007"}"#.utf8))
+        guard let sameIP else { throw NSError(domain: "Expected a long-form IPv6 address", code: 1) }
+        let report = ExitIPReport(direct: result, proxy: .success(sameIP, source: "test"))
+        try requireProbe(report.summary == "IP 相同", "Equivalent IPv6 addresses can use different text forms")
+        try requireProbe(ExitIP(Data(#"{"ip":"192.0.2.1\u0000invalid"}"#.utf8)) == nil, "An IP must not be truncated at an embedded NUL")
         let primary = ExitIP(Data(#"{"ip":"192.0.2.1","country":"US","region":"California"}"#.utf8))
         let addressOnly = ExitIP(Data(#"{"ip":"192.0.2.2"}"#.utf8))
         try requireProbe(primary?.location == "美国 · California" && addressOnly?.address == "192.0.2.2" && addressOnly?.location == "", "Support IPinfo and IP-only responses")
+    }
+    do {
+        let full = #"{"ip":"192.0.2.1","extra":""# + String(repeating: "x", count: 300_000) + #""}"#
+        let oversized = try LocalProbeProxy(status: 200, bodyMode: .streamed, body: full)
+        let healthy = try LocalProbeProxy(status: 200, body: #"{"ip":"192.0.2.2"}"#)
+        defer { oversized.stop(); healthy.stop() }
+        let result = await ExitIPResult.query(route: .direct, sources: [oversized.url, healthy.url])
+        guard case let .success(ip, _) = result else { throw NSError(domain: "Expected a valid fallback after a large response", code: 1) }
+        try requireProbe(ip.address == "192.0.2.2" && oversized.request != nil, "Bound streamed IP responses even without Content-Length")
     }
     do {
         let slow = try LocalProbeProxy(status: nil)
@@ -201,13 +236,14 @@ func runProbeTests() async throws {
         defer { proxy.stop() }
         let result = await probeHTTPService(host: "127.0.0.1", port: proxy.port, url: targetURL)
         try requireProbe(result.statusCode == code, "Expected HTTP \(code), received \(String(describing: result.statusCode))")
+        try requireProbe(result.connectionEstablished, "An HTTP response proves the proxy TCP connection succeeded")
         try requireProbe(result.isReachable == (code != 407), "Incorrect reachability for HTTP \(code)")
         try requireProbe((result.latencyMilliseconds != nil) == (code != 407), "Incorrect latency availability for HTTP \(code)")
         try requireProbe(proxy.request?.hasPrefix("GET \(targetURL) HTTP/") == true, "Request did not use the HTTP proxy request form")
         if code == 407 { try requireProbe(result.failure?.contains("407") == true, "Proxy authentication failure must be explained") }
     }
 
-    for connectStatus in [407, 200] {
+    for connectStatus in [407, 502, 200] {
         let proxy = try LocalProbeProxy(status: connectStatus)
         defer { proxy.stop() }
         let result = await probeHTTPService(host: "127.0.0.1", port: proxy.port, url: "https://example.test/probe")
@@ -216,7 +252,7 @@ func runProbeTests() async throws {
         if connectStatus == 407 {
             try requireProbe(result.statusCode == 407 && result.failure == "HTTP 407 · 代理需要认证", "CONNECT 407 must explain that the proxy requires authentication")
         } else {
-            try requireProbe(result.statusCode == nil, "A successful CONNECT followed by TLS failure must not appear as target HTTP 200")
+            try requireProbe(result.connectionEstablished && result.connectStatusCode == connectStatus && result.statusCode == nil, "CONNECT alone must not appear as a target HTTP response")
         }
     }
 
@@ -285,7 +321,7 @@ func runProbeTests() async throws {
         let closedPort = try boundProbeSocket()
         defer { Darwin.close(closedPort.descriptor) }
         let result = await probeHTTPService(host: "127.0.0.1", port: closedPort.port, url: targetURL)
-        try requireProbe(!result.isReachable && result.statusCode == nil && result.failure != nil, "A non-listening port must fail with a diagnostic")
+        try requireProbe(!result.isReachable && !result.connectionEstablished && result.statusCode == nil && result.failure != nil, "A non-listening port must fail with a diagnostic")
         let directResult = await probeHTTPService(route: .direct, url: "http://127.0.0.1:\(closedPort.port)/probe")
         try requireProbe(!directResult.isReachable && directResult.directPeerIP == nil && directResult.statusCode == nil && directResult.failure != nil && !directResult.summary.contains("代理"), "A failed direct request must report a target/timeout failure rather than a proxy: \(directResult.summary)")
     }
@@ -323,7 +359,7 @@ func runProbeTests() async throws {
         let startedAt = ProcessInfo.processInfo.systemUptime
         let result = await probeHTTPService(route: route, url: url)
         let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
-        try requireProbe(pendingServer.request != nil, "Timeout regression must exercise a connected server that never responds")
+        try requireProbe(result.connectionEstablished && pendingServer.request != nil, "Timeout regression must exercise a connected server that never responds")
         try requireProbe(!result.isReachable && result.failure == "连接超时（最多 3 秒）", "Both routes must enforce and report the three-second total timeout: \(result.summary)")
         try requireProbe(elapsed >= 2.5 && elapsed < 5, "The three-second deadline took \(elapsed) seconds")
     }

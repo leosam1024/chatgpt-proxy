@@ -2,15 +2,6 @@ import AppKit
 import Combine
 import SwiftUI
 
-extension Notification.Name {
-    static let proxyToggleGuard = Notification.Name("ChatGPTProxy.toggleGuard")
-    static let proxyApplyChatGPT = Notification.Name("ChatGPTProxy.applyChatGPT")
-    static let proxyOpenChatGPT = Notification.Name("ChatGPTProxy.openChatGPT")
-    static let proxyToggleTaskWake = Notification.Name("ChatGPTProxy.toggleTaskWake")
-    static let proxyWindowHidden = Notification.Name("ChatGPTProxy.windowHidden")
-    static let proxyWindowShown = Notification.Name("ChatGPTProxy.windowShown")
-}
-
 @MainActor
 final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSPopoverDelegate {
     static weak var shared: ProxyAppDelegate?
@@ -18,11 +9,14 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     let guardNotifications = GuardSystemNotifications()
     private var noticeSubscription: AnyCancellable?
     private var statusSubscription: AnyCancellable?
+    private var metricSubscription: AnyCancellable?
+    private var monitoringBindings = Set<AnyCancellable>()
     private var completionSubscription: AnyCancellable?
     private var wakeSubscription: AnyCancellable?
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
     private var completionNotice = TaskCompletionNotice()
+    private var attentionNotice = TaskAttentionNotice()
     let model = ProxyModel()
     private let menu = NSMenu()
     private var styleSubscription: AnyCancellable?
@@ -33,6 +27,7 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let toggleItem = NSMenuItem(title: "启用启动守护", action: #selector(toggleGuard), keyEquivalent: "")
     private let statusMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let taskStatusMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let quotaMenuItem = NSMenuItem(title: "", action: #selector(showMonitor), keyEquivalent: "")
     private let wakeToggleItem = NSMenuItem(title: "Codex 任务期间保活", action: #selector(toggleTaskWake), keyEquivalent: "")
     private let wakeStatusItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let lidItem = NSMenuItem(title: "开盖时保活", action: #selector(toggleLidWake), keyEquivalent: "")
@@ -40,11 +35,6 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let powerItem = NSMenuItem(title: "接电时保活", action: #selector(togglePowerWake), keyEquivalent: "")
     private let globalItem = NSMenuItem(title: "手动保活", action: nil, keyEquivalent: "")
     private let globalStop = NSMenuItem(title: "结束手动保活", action: #selector(stopGlobalWake), keyEquivalent: "")
-    var guardEnabled = false
-    var taskWakeEnabled = false
-    @Published var notifyWhenTasksFinish = false
-    var proxyDescription = "" { didSet { proxyMenuItem.title = "代理 · " + proxyDescription } }
-
     override init() {
         super.init()
         Self.shared = self
@@ -56,7 +46,7 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         item.button?.image = NSImage(systemSymbolName: "network", accessibilityDescription: "ChatGPT Proxy")
         item.button?.toolTip = "ChatGPT Proxy"
         menu.delegate = self
-        let show = NSMenuItem(title: "打开设置…", action: #selector(showSettings), keyEquivalent: "")
+        let show = NSMenuItem(title: "打开 Proxy 主窗口", action: #selector(showSettings), keyEquivalent: "")
         show.target = self
         applyItem.target = self
         openItem.target = self
@@ -64,10 +54,19 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         menu.addItem(applyItem)
         menu.addItem(openItem)
         menu.addItem(show)
+        proxyMenuItem.action = #selector(showProxy)
+        proxyMenuItem.target = self
         menu.addItem(proxyMenuItem)
+        taskStatusMenuItem.action = #selector(showMonitor)
+        taskStatusMenuItem.target = self
         menu.addItem(taskStatusMenuItem)
+        quotaMenuItem.isHidden = true
+        quotaMenuItem.target = self
+        menu.addItem(quotaMenuItem)
         wakeToggleItem.target = self
         menu.addItem(wakeToggleItem)
+        wakeStatusItem.target = self
+        wakeStatusItem.action = #selector(showProtection)
         menu.addItem(wakeStatusItem)
         let durations = NSMenu()
         for duration in WakeDuration.allCases {
@@ -90,6 +89,8 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         menu.addItem(.separator())
         toggleItem.target = self
         menu.addItem(toggleItem)
+        statusMenuItem.target = self
+        statusMenuItem.action = #selector(showProtection)
         menu.addItem(statusMenuItem)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出 ChatGPT Proxy", action: #selector(quitApplication), keyEquivalent: "q")
@@ -110,8 +111,6 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let reason = sources.active.map { $0 + "保活中" }
             let holding = reason != nil
             let symbol = holding ? "bolt.shield.fill" : activity.wakeState == .unknown ? "questionmark.circle" : activity.wakeState == .active ? "play.circle.fill" : "network"
-            let title = activity.wakeState == .active ? " \(activity.activeCount)" : activity.wakeState == .unknown ? " ?" : ""
-            if self.statusItem?.button?.title != title { self.statusItem?.button?.title = title }
             if self.statusItem?.button?.image?.name() != symbol {
                 let image = NSImage(systemSymbolName: symbol, accessibilityDescription: holding ? "正在保活" : activity.summary)
                 image?.setName(symbol)
@@ -119,11 +118,55 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             }
             let tip = "ChatGPT Proxy\nCodex · \(activity.summary)\n\(reason ?? (sources.paused ? "合盖已暂停手动保活" : "未保活"))\n\(status)"
             if self.statusItem?.button?.toolTip != tip { self.statusItem?.button?.toolTip = tip }
-            let taskTitle = "Codex · " + activity.summary
-            if self.taskStatusMenuItem.title != taskTitle { self.taskStatusMenuItem.title = taskTitle }
             if self.taskStatusMenuItem.toolTip != activity.detail { self.taskStatusMenuItem.toolTip = activity.detail }
+            let wakeTitle = reason ?? (sources.paused ? "手动保活已暂停" : "系统可自动休眠")
+            if self.wakeStatusItem.title != wakeTitle { self.wakeStatusItem.title = wakeTitle }
         }
-        completionSubscription = TaskActivityMonitor.shared.$snapshot.combineLatest($notifyWhenTasksFinish.removeDuplicates()).sink { [weak self] activity, enabled in
+        struct MenuPreferences: Equatable {
+            let mode = UserDefaults.standard.string(forKey: "codexMenuMetric") ?? "icon"
+            let alerts = UserDefaults.standard.bool(forKey: "codexLowQuotaAlerts")
+            let attention = UserDefaults.standard.bool(forKey: "codexAttentionAlerts")
+            let failures = UserDefaults.standard.bool(forKey: "codexToolFailureAlerts")
+            let lightweight = UserDefaults.standard.object(forKey: "codexLightMonitoring") as? Bool ?? true
+        }
+        let preferences = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .map { _ in MenuPreferences() }.prepend(MenuPreferences()).removeDuplicates().receive(on: DispatchQueue.main)
+        preferences.combineLatest(model.$windowVisible, model.$selectedPage)
+            .sink { preferences, visible, page in
+                TaskActivityMonitor.shared.configure(lightweight: preferences.lightweight, displaysSpeed: preferences.mode == "speed" || (visible && page == .monitor))
+            }.store(in: &monitoringBindings)
+        let options = preferences.combineLatest(CodexLoginQuota.shared.$reading, guardNotifications.$authorized.removeDuplicates())
+        metricSubscription = TaskActivityMonitor.shared.$metrics.combineLatest(TaskActivityMonitor.shared.$snapshot, model.$provider, options)
+            .sink { [weak self] metrics, activity, provider, options in
+                let (preferences, login, authorized) = options
+                guard let self else { return }
+                if authorized, let summary = self.attentionNotice.receive(tasks: metrics.tasks, activity: activity, prompts: preferences.attention, failures: preferences.failures) {
+                    self.guardNotifications.sendTaskAttention(summary)
+                }
+                let providerWindows = metrics.currentQuotas(provider: provider)
+                let missing = providerWindows.isEmpty
+                if missing && (preferences.alerts || preferences.mode == "quota" || self.panel?.isShown == true || (self.model.windowVisible && self.model.selectedPage == .monitor)) {
+                    CodexLoginQuota.shared.refresh()
+                }
+                var title = metrics.menuTitle(mode: preferences.mode, activity: activity, provider: provider)
+                let account = login.windows.activeWindows(at: Date())
+                if missing && preferences.mode == "quota" && activity.wakeState == .active, let used = account.map(\.usedPercent).max() {
+                    title = String(format: login.failed ? " 上次 %.0f%%" : " 账号 %.0f%%", max(0, 100 - used))
+                }
+                if self.statusItem?.button?.title != title { self.statusItem?.button?.title = title }
+                let speed = metrics.menuTitle(mode: "speed", activity: activity, provider: provider)
+                let taskTitle = "Codex · " + activity.summary + (speed.isEmpty ? "" : " ·" + speed)
+                if self.taskStatusMenuItem.title != taskTitle { self.taskStatusMenuItem.title = taskTitle }
+                let quota = metrics.quotaSummary(provider: provider, login: login) ?? ""
+                if self.quotaMenuItem.title != quota {
+                    self.quotaMenuItem.title = quota
+                    self.quotaMenuItem.isHidden = quota.isEmpty
+                }
+                if preferences.alerts && !(missing && login.failed) {
+                    self.guardNotifications.checkQuota(missing ? account : providerWindows)
+                }
+            }
+        completionSubscription = TaskActivityMonitor.shared.$snapshot.combineLatest(model.$preferences.map(\.notifyWhenTasksFinish).removeDuplicates()).sink { [weak self] activity, enabled in
             guard let self else { return }
             if self.completionNotice.receive(activity.wakeState, enabled: enabled, activeServers: activity.activeServerIDs, liveServers: activity.liveServerIDs) {
                 self.guardNotifications.sendTaskCompletion()
@@ -131,26 +174,42 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
         TaskActivityMonitor.shared.start()
         wakeSubscription = TaskWakeController.shared.$status.removeDuplicates().sink { [weak self] status in
-            self?.wakeStatusItem.title = status
+            self?.wakeStatusItem.toolTip = status
         }
         model.loadSettings()
-        styleSubscription = model.$trayStyle.removeDuplicates().sink { [weak self] style in
+        model.startNetworkMonitoring()
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.publisher(for: NSWorkspace.willSleepNotification)
+            .sink { [weak self] _ in self?.model.suspendNetworkChecksForSleep() }.store(in: &monitoringBindings)
+        workspace.publisher(for: NSWorkspace.didWakeNotification)
+            .sink { [weak self] _ in self?.model.resumeNetworkChecksAfterWake() }.store(in: &monitoringBindings)
+        NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
+            .receive(on: DispatchQueue.main)
+            .sink { _ in TaskActivityMonitor.shared.refresh(forceProcesses: false) }.store(in: &monitoringBindings)
+        styleSubscription = model.$preferences.map(\.trayStyle).removeDuplicates().sink { [weak self] style in
             guard let self else { return }
             self.panel?.close()
             self.statusItem?.menu = style == .menu ? self.menu : nil
         }
-        let window = makeProxySettingsWindow(model: model, notifications: guardNotifications)
-        settingsWindow = window
-        window.delegate = self
-        window.isReleasedWhenClosed = false
-        updateLaunchActions(running: !model.runningChatGPTApplications().isEmpty)
+        NSWorkspace.shared.publisher(for: \.runningApplications)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.model.refreshClients() }.store(in: &monitoringBindings)
+
         if model.settingsLoaded && !model.windowVisible {
             NSApp.setActivationPolicy(.accessory)
-            // Mount the same observers as a visible launch without showing or focusing the window.
-            window.contentView?.layoutSubtreeIfNeeded()
         } else {
-            window.makeKeyAndOrderFront(nil)
+            model.windowVisible = true
+            mainWindow().makeKeyAndOrderFront(nil)
         }
+    }
+
+    private func mainWindow() -> NSWindow {
+        if let settingsWindow { return settingsWindow }
+        let window = makeProxySettingsWindow(model: model, notifications: guardNotifications)
+        window.delegate = self
+        window.isReleasedWhenClosed = false
+        settingsWindow = window
+        return window
     }
 
     @objc private func togglePanel() {
@@ -161,6 +220,7 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             return
         }
         if panel?.isShown == true { panel?.close(); return }
+        TaskActivityMonitor.shared.refresh()
         let popover = NSPopover()
         popover.delegate = self
         popover.behavior = .transient
@@ -169,16 +229,20 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             switch action {
             case .apply: self?.applyChatGPT()
             case .open: self?.openChatGPT()
-            case .settings: self?.showSettings()
+            case .mainWindow: self?.showSettings()
             case .quit: self?.quitApplication()
             }
         })
         panel = popover
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        TaskActivityMonitor.shared.panelVisible = popover.isShown
     }
 
     func popoverDidClose(_ notification: Notification) {
-        if notification.object as? NSPopover === panel { panel = nil }
+        if notification.object as? NSPopover === panel {
+            panel = nil
+            TaskActivityMonitor.shared.panelVisible = false
+        }
     }
 
     func presentGuardNotice(_ notice: GuardNotice) {
@@ -187,44 +251,50 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) { guardNotifications.refresh() }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guardNotifications.refresh()
+        guard model.windowVisible else { return }
+        model.installation = discoverChatGPTInstallation()
+        model.loginStartup.refresh()
+        model.checkServicesAutomaticallyIfDue()
+    }
 
     func menuWillOpen(_ menu: NSMenu) {
+        applyItem.title = model.clientIsRunning ? "应用并重启 ChatGPT…" : model.idleClientActionTitle
+        openItem.isHidden = !model.clientIsRunning
+        TaskActivityMonitor.shared.refresh()
+        if TaskActivityMonitor.shared.metrics.currentQuotas(provider: model.provider).isEmpty { CodexLoginQuota.shared.refresh() }
         let wake = GlobalWake.shared
         let lid = LidWake.shared
         globalItem.title = wake.session.map { "手动保活 · " + $0.menuTitle(closed: lid.closed) } ?? "手动保活"
-        lidItem.state = model.keepAwakeOnLidOpen ? .on : .off
-        lidItem.title = model.keepAwakeOnLidOpen || lid.isHolding ? "开盖时保活 · " + lid.status : "开盖时保活"
-        pauseItem.state = model.pauseManualWakeOnLidClose ? .on : .off
+        lidItem.state = model.preferences.keepAwakeOnLidOpen ? .on : .off
+        lidItem.title = model.preferences.keepAwakeOnLidOpen || lid.isHolding ? "开盖时保活 · " + lid.status : "开盖时保活"
+        pauseItem.state = model.preferences.pauseManualWakeOnLidClose ? .on : .off
         globalStop.isHidden = wake.session == nil
-        powerItem.state = model.keepAwakeOnPower ? .on : .off
-        powerItem.title = model.keepAwakeOnPower || PowerWake.shared.isHolding ? "接电时保活 · " + PowerWake.shared.status : "接电时保活"
+        powerItem.state = model.preferences.keepAwakeOnPower ? .on : .off
+        powerItem.title = model.preferences.keepAwakeOnPower || PowerWake.shared.isHolding ? "接电时保活 · " + PowerWake.shared.status : "接电时保活"
         for choice in globalItem.submenu?.items ?? [] {
             choice.state = !choice.isSeparatorItem && choice.tag == wake.session?.presetSeconds ? .on : .off
         }
-        toggleItem.state = guardEnabled ? .on : .off
-        wakeToggleItem.state = taskWakeEnabled ? .on : .off
+        proxyMenuItem.title = "代理 · " + (model.installerProxyConfiguration.map(proxyEndpoint(for:)) ?? "代理地址或端口无效")
+        toggleItem.state = model.preferences.guardSettings.enabled ? .on : .off
+        wakeToggleItem.state = model.preferences.keepAwakeDuringTasks ? .on : .off
         statusMenuItem.title = LaunchGuard.shared.status + (LaunchGuard.shared.controllerSummary.map { " · 上次检查：" + $0 } ?? "")
-    }
-
-    func updateLaunchActions(running: Bool) {
-        applyItem.title = running ? "应用并重启 ChatGPT…" : model.idleClientActionTitle
-        openItem.isHidden = !running
     }
 
     @objc private func toggleLidWake() {
         guard model.settingsLoaded, model.settingsStorageError == nil else { showSettings(); return }
-        model.keepAwakeOnLidOpen.toggle()
+        model.preferences.keepAwakeOnLidOpen.toggle()
     }
 
     @objc private func toggleLidPolicy() {
         guard model.settingsLoaded, model.settingsStorageError == nil else { showSettings(); return }
-        model.pauseManualWakeOnLidClose.toggle()
+        model.preferences.pauseManualWakeOnLidClose.toggle()
     }
 
     @objc private func togglePowerWake() {
         guard model.settingsLoaded, model.settingsStorageError == nil else { showSettings(); return }
-        model.keepAwakeOnPower.toggle()
+        model.preferences.keepAwakeOnPower.toggle()
     }
 
     @objc private func startGlobalWake(_ sender: NSMenuItem) {
@@ -238,20 +308,18 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         if GlobalWake.shared.error != nil { showSettings() }
     }
 
-    @objc private func applyChatGPT() {
-        NotificationCenter.default.post(name: .proxyApplyChatGPT, object: nil)
+    @objc private func applyChatGPT() { model.requestLaunch() }
+
+    @objc private func openChatGPT() { model.openExistingWindow() }
+
+    @objc private func toggleGuard() {
+        guard model.settingsLoaded, model.settingsStorageError == nil else { showSettings(); return }
+        model.preferences.guardSettings.enabled.toggle()
     }
 
-    @objc private func openChatGPT() {
-        NotificationCenter.default.post(name: .proxyOpenChatGPT, object: nil)
-    }
-
-    @objc func toggleGuard() {
-        NotificationCenter.default.post(name: .proxyToggleGuard, object: nil)
-    }
-
-    @objc func toggleTaskWake() {
-        NotificationCenter.default.post(name: .proxyToggleTaskWake, object: nil)
+    @objc private func toggleTaskWake() {
+        guard model.settingsLoaded, model.settingsStorageError == nil else { showSettings(); return }
+        model.preferences.keepAwakeDuringTasks.toggle()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -260,27 +328,38 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         TaskWakeController.shared.stop()
     }
 
+    @objc private func showMonitor() { showPage(.monitor) }
+    @objc private func showProxy() { showPage(.proxy) }
+    @objc private func showProtection() { showPage(.protection) }
+
     func showPage(_ page: SettingsPage) {
         model.selectedPage = page
+        panel?.close()
         if settingsWindow?.isKeyWindow != true { showSettings() }
     }
 
     @objc func showSettings() {
+        TaskActivityMonitor.shared.refresh()
         panel?.close()
         NSApp.setActivationPolicy(.regular)
-        settingsWindow?.makeKeyAndOrderFront(nil)
+        model.showWindow()
+        let window = mainWindow()
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        NotificationCenter.default.post(name: .proxyWindowShown, object: nil)
     }
 
     func hideSettings() {
         settingsWindow?.orderOut(nil)
         NSApp.setActivationPolicy(.accessory)
-        NotificationCenter.default.post(name: .proxyWindowHidden, object: nil)
+        model.hideWindow()
     }
 
+    func windowDidMiniaturize(_ notification: Notification) { model.hideWindow() }
+    func windowDidDeminiaturize(_ notification: Notification) { model.showWindow() }
+
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if model.closeToMenuBar { hideSettings() }
+        if model.preferences.closeToMenuBar { hideSettings() }
         else { quitApplication() }
         return false
     }
@@ -293,91 +372,4 @@ final class ProxyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     @objc private func quitApplication() { NSApp.terminate(nil) }
-}
-
-@MainActor
-struct TrayPanel: View {
-    enum Action { case apply, open, settings, quit }
-    @ObservedObject var model: ProxyModel
-    @ObservedObject private var activity = TaskActivityMonitor.shared
-    @ObservedObject private var power = PowerWake.shared
-    @ObservedObject private var lid = LidWake.shared
-    @ObservedObject private var wake = TaskWakeController.shared
-    @State private var running = false
-    let perform: (Action) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("ChatGPT Proxy").font(.headline)
-                Spacer()
-                HStack(spacing: 5) {
-                    Circle().fill(running ? Color.green : .secondary).frame(width: 7, height: 7)
-                    Text(running ? "ChatGPT 运行中" : model.idleClientStatus).font(.callout)
-                }.fixedSize().accessibilityElement(children: .combine)
-            }
-            Text(model.installerProxyConfiguration.map(proxyEndpoint(for:)) ?? "代理地址或端口无效")
-                .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(Color.supportingText)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
-                Button { perform(.apply) } label: {
-                    Label(running ? "应用并重启 ChatGPT…" : model.idleClientActionTitle, systemImage: running ? "arrow.clockwise" : model.installation == nil ? "arrow.down.circle" : "play.fill")
-                        .frame(maxWidth: .infinity)
-                }.buttonStyle(.borderedProminent).disabled(model.isBusy || model.isWaitingForEnvironmentSync)
-                if running { Button("显示窗口") { perform(.open) } }
-            }
-            trayToggle("启动守护", $model.guardSettings.enabled)
-            Divider()
-            Text("保活").font(.callout.weight(.semibold)).foregroundStyle(Color.supportingText)
-            GlobalWakeMenu()
-            trayToggle("合盖时忽略手动保活", $model.pauseManualWakeOnLidClose)
-            trayToggle("开盖时保活", $model.keepAwakeOnLidOpen, status: model.keepAwakeOnLidOpen || lid.isHolding ? lid.status : nil)
-            trayToggle("接电时保活", $model.keepAwakeOnPower, status: model.keepAwakeOnPower || power.isHolding ? power.status : nil)
-            VStack(alignment: .leading, spacing: 4) {
-                trayToggle("Codex 任务期间保活", $model.keepAwakeDuringTasks)
-                Label(activity.snapshot.summary, systemImage: wake.isHolding ? "bolt.fill" : "terminal")
-                    .font(.callout).foregroundStyle(Color.supportingText)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Divider()
-            HStack {
-                Button { perform(.settings) } label: { Label("打开设置…", systemImage: "gearshape") }
-                Spacer()
-                Button("退出") { perform(.quit) }
-            }
-        }
-        .padding(16).frame(width: 360)
-        // A status-item popover is interactive even when the foreground app owns the key window.
-        .background(Color(nsColor: .windowBackgroundColor))
-        .environment(\.appearsActive, true)
-        .onReceive(NSWorkspace.shared.publisher(for: \.runningApplications)) { _ in
-            running = !model.runningChatGPTApplications().isEmpty
-        }
-        .onChange(of: model.installation?.applicationURL) { _ in
-            running = !model.runningChatGPTApplications().isEmpty
-        }
-    }
-
-    private func trayToggle(_ title: String, _ enabled: Binding<Bool>, status: String? = nil) -> some View {
-        let editable = model.settingsLoaded && model.settingsStorageError == nil
-        let track = enabled.wrappedValue ? Color.accentColor : Color.primary.opacity(0.12)
-        return HStack(spacing: 10) {
-            Button { enabled.wrappedValue.toggle() } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                    if let status {
-                        Text(status).font(.callout).foregroundStyle(Color.supportingText)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).focusable(false).accessibilityHidden(true)
-            Toggle(title, isOn: enabled).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                .background(Capsule().fill(editable ? track : .clear))
-                .accessibilityLabel(Text(title)).accessibilityHint(Text(status ?? ""))
-        }
-        .disabled(!editable)
-    }
 }

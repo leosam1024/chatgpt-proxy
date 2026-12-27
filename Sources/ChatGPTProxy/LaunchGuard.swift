@@ -48,7 +48,8 @@ func launchProxyArguments(_ arguments: [String]) -> LaunchProxyArguments {
     for mapping in values[0].split(separator: ";", omittingEmptySubsequences: false) {
         let pair = mapping.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
         if pair.count == 2 && !["http", "https", "socks", "ftp"].contains(String(pair[0])) { return .unknown }
-        let endpoints = pair.last!.split(separator: ",", omittingEmptySubsequences: false)
+        guard let targets = pair.last else { return .unknown }
+        let endpoints = targets.split(separator: ",", omittingEmptySubsequences: false)
         for endpoint in endpoints {
             let value = String(endpoint)
             guard !value.isEmpty, !value.contains(where: { $0.isWhitespace }) else { return .unknown }
@@ -59,39 +60,6 @@ func launchProxyArguments(_ arguments: [String]) -> LaunchProxyArguments {
         }
     }
     return .configured
-}
-
-func decodeLaunchArguments(_ bytes: [UInt8]) -> [String]? {
-    guard bytes.count > MemoryLayout<Int32>.size else { return nil }
-    var argc: Int32 = 0
-    withUnsafeMutableBytes(of: &argc) { $0.copyBytes(from: bytes.prefix(4)) }
-    guard argc > 0, Int(argc) <= bytes.count else { return nil }
-    var cursor = 4
-    // KERN_PROCARGS2: argc, executable path, padding, argc NUL-terminated arguments, environment.
-    guard let executableEnd = bytes[cursor...].firstIndex(of: 0) else { return nil }
-    cursor = executableEnd + 1
-    while cursor < bytes.count && bytes[cursor] == 0 { cursor += 1 }
-    var result: [String] = []
-    for _ in 0..<argc {
-        guard cursor < bytes.count, let end = bytes[cursor...].firstIndex(of: 0),
-              let value = String(bytes: bytes[cursor..<end], encoding: .utf8) else { return nil }
-        result.append(value)
-        cursor = end + 1
-    }
-    return result
-}
-
-func processArguments(_ pid: pid_t) -> [String]? {
-    var maximum: Int32 = 0
-    var size = MemoryLayout<Int32>.size
-    var maximumMIB = [CTL_KERN, KERN_ARGMAX]
-    guard sysctl(&maximumMIB, 2, &maximum, &size, nil, 0) == 0, maximum > 0 else { return nil }
-    var bytes = [UInt8](repeating: 0, count: Int(maximum))
-    size = bytes.count
-    var mib = [CTL_KERN, KERN_PROCARGS2, pid]
-    let result = bytes.withUnsafeMutableBytes { sysctl(&mib, 3, $0.baseAddress, &size, nil, 0) }
-    guard result == 0 else { return nil }
-    return decodeLaunchArguments(Array(bytes.prefix(size)))
 }
 
 func launchGuardControllerURL(_ address: String) -> URL? {
@@ -117,7 +85,7 @@ enum TUNFailure: Error, Equatable {
     var message: String {
         switch self {
         case .invalidAddress: return "控制地址无效，请填写本机 HTTP 控制接口及端口"
-        case .invalidSecret: return "Secret 含换行，请重新读取 Clash Verge 配置"
+        case .invalidSecret: return "Secret 含控制字符，请重新读取 Clash Verge 配置"
         case .unreachable: return "连不上控制接口，请确认 Clash 已运行并核对控制端口"
         case .timeout: return "控制接口在 0.5 秒内未响应，请重试"
         case .invalidResponse: return "响应中没有有效的 TUN 状态，请确认使用的是控制端口而非代理端口"
@@ -132,7 +100,7 @@ enum TUNFailure: Error, Equatable {
 
 func queryLaunchGuardTUN(controller: String, secret: String) async -> Result<Bool, TUNFailure> {
     guard let url = launchGuardControllerURL(controller) else { return .failure(.invalidAddress) }
-    guard !secret.contains("\r"), !secret.contains("\n") else { return .failure(.invalidSecret) }
+    guard secret.rangeOfCharacter(from: .controlCharacters) == nil else { return .failure(.invalidSecret) }
     let configuration = URLSessionConfiguration.ephemeral
     configuration.connectionProxyDictionary = [:]
     configuration.timeoutIntervalForRequest = 0.5
@@ -146,13 +114,13 @@ func queryLaunchGuardTUN(controller: String, secret: String) async -> Result<Boo
     return await withTaskGroup(of: Result<Bool, TUNFailure>.self) { group in
         group.addTask {
             do {
-                let (data, response) = try await session.data(for: request)
-                guard let http = response as? HTTPURLResponse else { return .failure(.invalidResponse) }
+                let (data, http) = try await session.metadata(for: request, limit: 1024 * 1024)
                 guard http.statusCode == 200 else { return .failure(.http(http.statusCode)) }
                 guard let enabled = launchGuardTUNEnabled(data) else { return .failure(.invalidResponse) }
                 return .success(enabled)
             } catch let error as URLError {
                 switch error.code {
+                case .dataLengthExceedsMaximum, .badServerResponse: return .failure(.invalidResponse)
                 case .cannotConnectToHost, .cannotFindHost: return .failure(.unreachable)
                 case .timedOut: return .failure(.timeout)
                 case .cancelled: return .failure(.cancelled)
@@ -164,7 +132,7 @@ func queryLaunchGuardTUN(controller: String, secret: String) async -> Result<Boo
             do { try await Task.sleep(nanoseconds: 500_000_000); return .failure(.timeout) }
             catch { return .failure(.cancelled) }
         }
-        let result = await group.next()!
+        let result = await group.next() ?? .failure(.cancelled)
         group.cancelAll()
         return result
     }

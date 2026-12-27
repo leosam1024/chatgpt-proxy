@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import Foundation
 import ServiceManagement
 
@@ -9,8 +10,8 @@ struct LegacyLoginItem {
     let appURL: URL
 
     func isEnabled() throws -> Bool {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return false }
-        let value = try PropertyListSerialization.propertyList(from: Data(contentsOf: fileURL), format: nil) as? [String: Any]
+        guard let data = try readProxySettingsData(fileURL) else { return false }
+        let value = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         guard value?["Label"] as? String == Self.label,
               let arguments = value?["ProgramArguments"] as? [String],
               arguments == programArguments,
@@ -35,8 +36,8 @@ struct LegacyLoginItem {
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: fileURL, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
-        } else if FileManager.default.fileExists(atPath: fileURL.path) {
-            try FileManager.default.removeItem(at: fileURL)
+        } else if unlink(fileURL.path) != 0, errno != ENOENT {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
     }
 }

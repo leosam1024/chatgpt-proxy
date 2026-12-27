@@ -1,6 +1,48 @@
 import SwiftUI
 import AppKit
 
+func chatGPTProxyArguments(endpoint: String, bypass: [String]) -> [String] {
+    ["--proxy-server=http=\(endpoint);https=\(endpoint)", "--proxy-bypass-list=\(bypass.joined(separator: ";"))"]
+}
+
+func proxyLaunchFlags(_ arguments: [String]) -> [String]? {
+    if launchProxyArguments(arguments) == .unknown { return nil }
+    var options = arguments.dropFirst().prefix { $0 != "--" }.makeIterator()
+    var flags: [String] = []
+    while let option = options.next() {
+        if option == "--proxy-server" || option == "--proxy-bypass-list" {
+            guard let value = options.next(), !value.hasPrefix("--") else { return nil }
+            flags.append("\(option)=\(value)")
+        } else if option.hasPrefix("--proxy-server=") || option.hasPrefix("--proxy-bypass-list=") {
+            flags.append(option)
+        }
+    }
+    return flags
+}
+
+enum ProxyApplicationState: String {
+    case applied = "已应用"
+    case pending = "需重启"
+    case unknown = "未确认"
+
+    init(arguments: [[String]?], endpoint: String, bypass: [String]) {
+        let expected = chatGPTProxyArguments(endpoint: endpoint, bypass: bypass).sorted()
+        if arguments.compactMap({ $0 }).contains(where: { $0.sorted() != expected }) {
+            self = .pending
+        } else {
+            self = arguments.isEmpty || arguments.contains(nil) ? .unknown : .applied
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .applied: return "checkmark.circle"
+        case .pending: return "arrow.clockwise.circle"
+        case .unknown: return "questionmark.circle"
+        }
+    }
+}
+
 struct ConsistencyRow: Identifiable {
     let id: String
     let detail: String
@@ -8,15 +50,8 @@ struct ConsistencyRow: Identifiable {
 
 func environmentComparison(_ contents: String, configuration: ProxyConfiguration) throws -> [ConsistencyRow] {
     var rows: [ConsistencyRow] = []
-    let records = try dotenvRecords(contents)
-    let expected = proxyVariables(configuration)
-    var values: [String: [String]] = [:]
-    for record in records {
-        guard let key = record.key, proxyEnvironmentKeys.contains(key.lowercased()), let equal = record.text.firstIndex(of: "=") else { continue }
-        let value = record.text[record.text.index(after: equal)...].trimmingCharacters(in: .whitespacesAndNewlines)
-        values[key, default: []].append(value)
-    }
-    for (key, value) in expected {
+    let values = try parseDotenv(contents).proxyValues
+    for (key, value) in proxyVariables(configuration) {
         let entries = values[key] ?? []
         let match = entries.count == 1 && (entries[0] == value || entries[0] == dotenvQuoted(value) || entries[0] == "'\(value)'")
         rows.append(ConsistencyRow(id: key, detail: entries.isEmpty ? "缺失" : entries.count > 1 ? "重复定义" : match ? "一致" : "冲突或格式无法确认"))
@@ -34,8 +69,8 @@ private func consistencyRows(model: ProxyModel) -> [ConsistencyRow] {
     let configuration = ProxyConfiguration(host: host, port: port, bypass: saved.bypassList)
     let endpoint = proxyEndpoint(for: configuration)
     var rows = [ConsistencyRow(id: "保存配置", detail: "\(endpoint)")]
-    if let home = try? codexHomeURL(), let data = try? readRegularConfigurationFile(home.appendingPathComponent(".env")),
-       let contents = String(data: data, encoding: .utf8), let comparison = try? environmentComparison(contents, configuration: configuration) {
+    if let home = try? codexHomeURL(), let data = try? readCodexEnvironment(homeURL: home).data,
+       let contents = configurationText(data), let comparison = try? environmentComparison(contents, configuration: configuration) {
         rows += comparison
     } else {
         rows.append(ConsistencyRow(id: "Codex .env", detail: "未知：缺失或无法解析"))
@@ -44,12 +79,13 @@ private func consistencyRows(model: ProxyModel) -> [ConsistencyRow] {
     if apps.isEmpty { rows.append(ConsistencyRow(id: "ChatGPT", detail: "未运行")) }
     for (index, app) in apps.enumerated() {
         let title = apps.count == 1 ? "ChatGPT" : "ChatGPT \(index + 1)"
-        guard let arguments = processArguments(app.processIdentifier) else {
-            rows.append(ConsistencyRow(id: title, detail: "未知：无法读取运行参数")); continue
+        guard let flags = processArguments(app.processIdentifier).flatMap(proxyLaunchFlags) else {
+            rows.append(ConsistencyRow(id: title, detail: "未知：无法确认运行参数")); continue
         }
-        for (flag, value) in [("proxy-server", "http=\(endpoint);https=\(endpoint)"), ("proxy-bypass-list", saved.bypassList.joined(separator: ";"))] {
-            let matches = arguments.filter { $0.hasPrefix("--\(flag)=") }
-            rows.append(ConsistencyRow(id: "\(title) · \(flag)", detail: matches.isEmpty ? "缺失：未显式设置" : matches == ["--\(flag)=\(value)"] ? "一致" : "冲突"))
+        for expected in chatGPTProxyArguments(endpoint: endpoint, bypass: saved.bypassList) {
+            let flag = expected.dropFirst(2).prefix { $0 != "=" }
+            let matches = flags.filter { $0.hasPrefix("--\(flag)=") }
+            rows.append(ConsistencyRow(id: "\(title) · \(flag)", detail: matches.isEmpty ? "缺失或未生效" : matches == [expected] ? "一致" : "冲突"))
         }
     }
     return rows

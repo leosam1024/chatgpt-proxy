@@ -1,6 +1,12 @@
 import Darwin
 import Foundation
 
+func isValidBypassEntry(_ entry: String) -> Bool {
+    !entry.isEmpty && !entry.unicodeScalars.contains(where: {
+        CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) || ",;\"'=".unicodeScalars.contains($0)
+    })
+}
+
 // A prediction from the current Chromium-style list, not proof of a client's active route.
 enum ProxyBypassDecision: Equatable {
     case direct(rule: String)
@@ -14,7 +20,7 @@ func previewProxyBypass(_ input: String, entries: [String]) -> ProxyBypassDecisi
     let value = address.contains("://") ? address : "https://" + address
     guard let url = URLComponents(string: value), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
           url.user == nil, url.password == nil, let host = url.host, !host.isEmpty, normalizedProxyHost(from: host) != nil,
-          (1...65535).contains(url.port ?? 443), let absolute = url.url?.absoluteString else { return nil }
+          url.hasValidServicePort, let absolute = url.url?.absoluteString else { return nil }
     return proxyBypassDecision(url: absolute, entries: entries)
 }
 

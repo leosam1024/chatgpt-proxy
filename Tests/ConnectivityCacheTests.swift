@@ -31,6 +31,12 @@ func runConnectivityCacheTests() throws {
     try check(log.entry(for: .website, result: reachable, automatic: true) != nil, "Record recovery")
     try check(log.entry(for: .website, result: slower, automatic: false)?.contains("456 ms") == true, "Manual checks retain latency")
 
+    var changes = NetworkPathChangeDetector()
+    try check(!changes.changed(to: "wifi/ipv4"), "The initial path establishes a baseline without requesting recovery")
+    try check(!changes.changed(to: "wifi/ipv4"), "An unchanged path does not trigger a refresh")
+    try check(changes.changed(to: "vpn/ipv4"), "A route change triggers recovery")
+    try check(changes.changed(to: "wifi/ipv4"), "Returning to a previous path is also a new change")
+
     var cache = ConnectivityCache()
 
     try check(cache.result(host: "127.0.0.1", port: 7890, now: checkedAt) == nil, "An empty cache has no result")
@@ -51,7 +57,9 @@ func runConnectivityCacheTests() throws {
     cache.record(failed, host: "127.0.0.1", port: 7890, checkedAt: checkedAt)
     try check(cache.result(host: "127.0.0.1", port: 7890, now: checkedAt)?.isReachable == false, "Failure results are cached as well as successful results")
     try check(cache.result(host: "127.0.0.1", port: 7890, now: checkedAt)?.failure == "连接超时", "The original failure explanation is preserved")
-    try check(cache.result(host: "127.0.0.1", port: 7890, now: checkedAt.addingTimeInterval(300)) == nil, "Failure results use the same five-minute expiry")
+    try check(cache.result(host: "127.0.0.1", port: 7890, now: checkedAt.addingTimeInterval(14.999)) != nil, "Failures are briefly reusable before fifteen seconds")
+    try check(cache.result(host: "127.0.0.1", port: 7890, now: checkedAt.addingTimeInterval(15)) == nil, "Failures expire at exactly fifteen seconds so a recovered proxy can be retried")
+    try check(cache.checkedAt(host: "127.0.0.1", port: 7890) == checkedAt, "An expired failure keeps its original display timestamp")
 
     cache.record(reachable, host: "Proxy.Example", port: 7890, checkedAt: checkedAt)
     try check(cache.result(host: "proxy.example", port: 7890, now: checkedAt) != nil, "DNS hostnames compare case-insensitively")

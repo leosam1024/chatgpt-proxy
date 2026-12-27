@@ -17,8 +17,8 @@ enum WakeDuration: Int, CaseIterable {
         }
     }
 
-    static func midnight(after now: Date, calendar: Calendar = .current) -> Date {
-        calendar.dateInterval(of: .day, for: now)!.end
+    static func midnight(after now: Date, calendar: Calendar = .current) -> Date? {
+        calendar.dateInterval(of: .day, for: now)?.end
     }
 
     static func seconds(until end: Date, now: Date) -> Int? {
@@ -36,8 +36,13 @@ private struct DeadlinePicker: View {
             DatePicker("截止时间", selection: $date, displayedComponents: [.date, .hourAndMinute])
                 .labelsHidden().datePickerStyle(.field)
             HStack {
-                Button("今晚 24:00") { date = WakeDuration.midnight(after: Date()) }
-                Button("明天 12:00") { date = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: WakeDuration.midnight(after: Date()))! }
+                Button("今晚 24:00") {
+                    if let midnight = WakeDuration.midnight(after: Date()) { date = midnight }
+                }
+                Button("明天 12:00") {
+                    if let midnight = WakeDuration.midnight(after: Date()),
+                       let noon = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: midnight) { date = noon }
+                }
             }
         }
         .padding(5)
@@ -79,8 +84,8 @@ final class GlobalWake: ObservableObject {
 
         func countdown(at now: Date) -> String {
             guard seconds > 0 else { return summary }
-            let minutes = Int(ceil(end.timeIntervalSince(now) / 60))
-            if minutes <= 0 { return "即将结束" }
+            guard let remaining = WakeDuration.seconds(until: end, now: now) else { return "即将结束" }
+            let minutes = (remaining + 59) / 60
             let hours = minutes >= 60 ? "\(minutes / 60) 小时" : ""
             let rest = minutes % 60 == 0 ? "" : "\(minutes % 60) 分钟"
             let calendar = Calendar.current
@@ -96,19 +101,20 @@ final class GlobalWake: ObservableObject {
 
         // Match both process birth and command before stopping a saved session.
         var matches: Bool {
-            guard pid > 1, (try? taskActivityProcessStart(pid)) == start else { return false }
+            guard pid > 1, (try? processStartDate(pid)) == start else { return false }
             guard let actual = processArguments(pid), let executable = actual.first else { return false }
-            let expected = GlobalWake.command(seconds: seconds, deadline: deadline, lidAware: lidAware == true)
-            return actual.dropFirst() == expected.dropFirst() &&
-                URL(fileURLWithPath: executable).resolvingSymlinksInPath().path == URL(fileURLWithPath: expected[0]).resolvingSymlinksInPath().path
+            guard let expected = GlobalWake.command(seconds: seconds, deadline: deadline, lidAware: lidAware == true) else { return false }
+            return actual.dropFirst().elementsEqual(expected.arguments) &&
+                URL(fileURLWithPath: executable).resolvingSymlinksInPath() == expected.url.resolvingSymlinksInPath()
         }
     }
 
-    nonisolated private static func command(seconds: Int, deadline: Date?, lidAware: Bool) -> [String] {
+    nonisolated private static func command(seconds: Int, deadline: Date?, lidAware: Bool) -> (url: URL, arguments: [String])? {
         if lidAware {
-            return [Bundle.main.executableURL!.path, LidTimer.flag, String(deadline?.timeIntervalSince1970 ?? 0)]
+            guard let executable = Bundle.main.executableURL else { return nil }
+            return (executable, [LidTimer.flag, String(deadline?.timeIntervalSince1970 ?? 0)])
         }
-        return seconds == 0 ? ["/usr/bin/caffeinate", "-i"] : ["/usr/bin/caffeinate", "-i", "-t", String(seconds)]
+        return (URL(fileURLWithPath: "/usr/bin/caffeinate"), seconds == 0 ? ["-i"] : ["-i", "-t", String(seconds)])
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -126,7 +132,11 @@ final class GlobalWake: ObservableObject {
         switch duration {
         case .today:
             let now = Date()
-            start(seconds: Int(ceil(WakeDuration.midnight(after: now).timeIntervalSince(now))))
+            guard let end = WakeDuration.midnight(after: now), let seconds = WakeDuration.seconds(until: end, now: now) else {
+                error = "无法计算今天的结束时间，请选择其他时长。"
+                return
+            }
+            replace(seconds: seconds, deadline: end)
         case .deadline:
             if let seconds = chooseDeadline() { start(seconds: seconds) }
         case .custom:
@@ -154,11 +164,19 @@ final class GlobalWake: ObservableObject {
     private func chooseDeadline() -> Int? {
         let dialog = NSAlert()
         dialog.messageText = "设置保活截止时间"
-        var end = WakeDuration.midnight(after: Date())
+        guard var end = WakeDuration.midnight(after: Date()) else {
+            error = "无法计算今天的结束时间，请选择其他时长。"
+            return nil
+        }
         let confirm = dialog.addButton(withTitle: session == nil ? "开始保活" : "更新截止时间")
         dialog.addButton(withTitle: "取消")
         func update(_ value: Date) {
-            end = Calendar.current.dateInterval(of: .minute, for: value)!.start
+            guard let start = Calendar.current.dateInterval(of: .minute, for: value)?.start else {
+                confirm.isEnabled = false
+                dialog.informativeText = "请选择有效的截止时间。"
+                return
+            }
+            end = start
             confirm.isEnabled = WakeDuration.seconds(until: end, now: Date()) != nil
             dialog.informativeText = confirm.isEnabled
                 ? "保活至 " + end.formatted(.dateTime.year().month().day().weekday().hour().minute())
@@ -189,12 +207,25 @@ final class GlobalWake: ObservableObject {
     }
 
     private func replace(seconds: Int, deadline: Date?) {
-        let remaining = deadline.map { Int(ceil($0.timeIntervalSinceNow)) } ?? 0
-        if deadline != nil && remaining <= 0 { stop(); return }
-        let command = Self.command(seconds: remaining, deadline: deadline, lidAware: pauseOnClose)
+        let remaining: Int
+        if let deadline {
+            let now = Date()
+            if deadline <= now { stop(); return }
+            guard let duration = WakeDuration.seconds(until: deadline, now: now) else {
+                error = "保活截止时间超出范围，请重新选择。"
+                return
+            }
+            remaining = duration
+        } else {
+            remaining = 0
+        }
+        guard let command = Self.command(seconds: remaining, deadline: deadline, lidAware: pauseOnClose) else {
+            error = "找不到手动保活程序，请重新安装 ChatGPT Proxy。"
+            return
+        }
         let child = Process()
-        child.executableURL = URL(fileURLWithPath: command[0])
-        child.arguments = Array(command.dropFirst())
+        child.executableURL = command.url
+        child.arguments = command.arguments
         child.environment = [:]
         child.standardInput = FileHandle.nullDevice
         child.standardOutput = FileHandle.nullDevice
@@ -202,7 +233,7 @@ final class GlobalWake: ObservableObject {
         do {
             try child.run()
             let pid = child.processIdentifier
-            let next = Session(pid: pid, start: try taskActivityProcessStart(pid), seconds: remaining,
+            let next = Session(pid: pid, start: try processStartDate(pid), seconds: remaining,
                                lidAware: pauseOnClose, deadline: deadline, originalSeconds: seconds)
             let data = try PropertyListEncoder().encode(next)
             guard next.matches else { throw CocoaError(.executableNotLoadable) }

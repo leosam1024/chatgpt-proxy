@@ -31,19 +31,22 @@ final class PowerWake: ObservableObject {
 
     private func refresh() {
         guard source != nil else { return }
-        let info = IOPSCopyPowerSourcesInfo().takeRetainedValue()
-        let type = IOPSGetProvidingPowerSourceType(info).takeUnretainedValue() as String
-        update(onAC: type == kIOPSACPowerValue)
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() else {
+            update(onAC: nil)
+            return
+        }
+        update(onAC: (type as String) == kIOPSACPowerValue)
     }
 
-    func update(onAC: Bool, inactive: String = "等待接入电源") {
+    func update(onAC: Bool?, inactive: String = "等待接入电源") {
         do {
-            try hold.set(onAC, reason: "ChatGPT Proxy: external power connected")
+            try hold.set(onAC == true, reason: "ChatGPT Proxy: external power connected")
             if isHolding != hold.active { isHolding = hold.active }
-            let next = onAC ? "已接通电源，正在保活" : inactive
+            let next = onAC.map { $0 ? "已接通电源，正在保活" : inactive } ?? "无法确认供电状态，接电保活已暂停"
             if status != next { status = next }
         } catch {
-            status = (onAC ? "启用失败" : "释放失败，仍在保活") + "（\((error as NSError).code)）"
+            status = (onAC == true ? "启用失败" : "释放失败，仍在保活") + "（\((error as NSError).code)）"
         }
     }
 }

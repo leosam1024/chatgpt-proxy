@@ -4,7 +4,7 @@ private struct SettingsSection<Content: View>: View {
     let title: String
     let symbol: String
     var status: String? = nil
-    var spacing: CGFloat = 12
+    var spacing: CGFloat = 10
     @ViewBuilder let content: () -> Content
 
     var body: some View {
@@ -19,8 +19,8 @@ private struct SettingsSection<Content: View>: View {
             }
             content()
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .settingsSurface()
     }
 }
@@ -71,6 +71,40 @@ private extension Text {
     }
 }
 
+@MainActor
+private struct LocalMonitorSettings: View {
+    @ObservedObject private var monitor = TaskActivityMonitor.shared
+    @AppStorage("codexLightMonitoring") private var lightweight = true
+
+    private var indexSummary: String {
+        if monitor.indexWriteFailed { return "索引未能写入磁盘" }
+        if monitor.discoveringHistory { return "正在补齐历史用量" }
+        return monitor.indexStatus.isEmpty ? "仅记录会话路径和日期" : monitor.indexStatus
+    }
+
+    var body: some View {
+        SettingsSection(title: "本机监控", symbol: "speedometer", spacing: 9) {
+            PreferenceRow(title: "轻量监控", detail: "空闲时减少进程检查，日志变动仍及时更新。", enabled: $lightweight)
+                .help("空闲时每 90 秒校准一次进程，有任务时每 30 秒校准。关闭后始终每 30 秒校准。")
+            Divider()
+            HStack {
+                Text(monitor.priceStatus + " · 每 6 小时更新").note()
+                Spacer(minLength: 4)
+                Button(monitor.isUpdatingPrices ? "更新中…" : "更新价格表") { monitor.updatePricesIfDue(force: true) }
+                    .disabled(monitor.isUpdatingPrices)
+                    .help("从 Agent Speed 获取公开价格，重新计算今日估算费用。")
+            }
+            HStack {
+                Text(indexSummary).note()
+                Spacer(minLength: 4)
+                Button("重建用量索引") { monitor.rebuildHistoryIndex() }
+                    .disabled(monitor.isRebuildingIndex)
+                    .help("重建 ChatGPT Proxy 的本地索引，不修改 Codex 会话或配置。")
+            }
+        }
+    }
+}
+
 private struct WakeFootnote: View {
     let sources: WakeSources
     @State private var justEnded = false
@@ -107,16 +141,16 @@ extension ContentView {
 
     var protectionPage: some View {
         HStack(alignment: .top, spacing: 14) {
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 SettingsSection(title: "手动保活", symbol: "timer") {
                     ManualWakeControls(wake: globalWake, paused: wakeSources.paused)
                     Divider()
-                    PreferenceRow(title: "合盖时忽略手动保活", detail: lidPolicyDetail, enabled: $model.pauseManualWakeOnLidClose)
+                    PreferenceRow(title: "合盖时忽略手动保活", detail: lidPolicyDetail, enabled: $model.preferences.pauseManualWakeOnLidClose)
                         .disabled(model.settingsStorageError != nil)
                 }
                 automaticWake
             }.frame(maxWidth: .infinity)
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 launchProtection
                 notificationTools
             }.frame(maxWidth: .infinity)
@@ -125,29 +159,29 @@ extension ContentView {
 
     private var automaticWake: some View {
         let sources = wakeSources
-        return SettingsSection(title: "自动保活", symbol: "bolt.fill", spacing: 15) {
-            PreferenceRow(title: "开盖时保活", detail: model.keepAwakeOnLidOpen || sources.lidOpen ? lidWake.status : "开盖即生效，使用电池时也会保持唤醒。",
-                          active: sources.lidOpen, enabled: $model.keepAwakeOnLidOpen)
+        return SettingsSection(title: "自动保活", symbol: "bolt.fill") {
+            PreferenceRow(title: "开盖时保活", detail: model.preferences.keepAwakeOnLidOpen || sources.lidOpen ? lidWake.status : "开盖即生效，使用电池时也会保持唤醒。",
+                          active: sources.lidOpen, enabled: $model.preferences.keepAwakeOnLidOpen)
             Divider()
-            PreferenceRow(title: "接电时保活", detail: model.keepAwakeOnPower || sources.power ? powerWake.status : "拔掉电源只会结束这一项保活。",
-                          active: sources.power, enabled: $model.keepAwakeOnPower)
+            PreferenceRow(title: "接电时保活", detail: model.preferences.keepAwakeOnPower || sources.power ? powerWake.status : "拔掉电源只会结束这一项保活。",
+                          active: sources.power, enabled: $model.preferences.keepAwakeOnPower)
             Divider()
-            PreferenceRow(title: "Codex 任务期间保活", detail: model.keepAwakeDuringTasks || sources.task ? taskWake.status : "检测到桌面版或 CLI 任务时保持唤醒。",
-                          active: sources.task, enabled: $model.keepAwakeDuringTasks)
+            PreferenceRow(title: "Codex 任务期间保活", detail: model.preferences.keepAwakeDuringTasks || sources.task ? taskWake.status : "检测到桌面版或 CLI 任务时保持唤醒。",
+                          active: sources.task, enabled: $model.preferences.keepAwakeDuringTasks)
         }.disabled(model.settingsStorageError != nil)
     }
 
     private var lidPolicyDetail: String {
-        if model.pauseManualWakeOnLidClose && lidWake.closed == nil { return "无法识别开合状态，手动保活照常进行。" }
+        if model.preferences.pauseManualWakeOnLidClose && lidWake.closed == nil { return "无法识别开合状态，手动保活照常进行。" }
         return "合盖后继续计时，开盖时未到期才恢复保活。"
     }
 
     private var launchProtection: some View {
         SettingsSection(title: "启动守护", symbol: "shield.lefthalf.filled", status: launchMonitor.status) {
-            PreferenceRow(title: "检查新启动的 ChatGPT", detail: "无代理参数且 TUN 关闭时退出；状态未知时放行。", enabled: $model.guardSettings.enabled)
+            PreferenceRow(title: "检查新启动的 ChatGPT", detail: "无代理参数且 TUN 关闭时退出；状态未知时放行。", enabled: $model.preferences.guardSettings.enabled)
             Divider()
-            PreferenceRow(title: "退出后用代理重启", detail: "仅在守护确认退出后启动一次。", enabled: $model.relaunchAfterGuardExit)
-                .disabled(!model.guardSettings.enabled)
+            PreferenceRow(title: "退出后用代理重启", detail: "仅在守护确认退出后启动一次。", enabled: $model.preferences.relaunchAfterGuardExit)
+                .disabled(!model.preferences.guardSettings.enabled)
             Divider()
             HStack {
                 Text("Clash 控制接口").fontWeight(.medium)
@@ -158,12 +192,12 @@ extension ContentView {
             HStack(alignment: .bottom) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("控制地址（非代理端口）").note()
-                    TextField("控制地址", text: $model.guardSettings.controller)
+                    TextField("控制地址", text: $model.preferences.guardSettings.controller)
                         .accessibilityLabel("Clash 控制地址")
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Secret（可选）").note()
-                    SecureField("Secret", text: $model.guardSettings.secret)
+                    SecureField("Secret", text: $model.preferences.guardSettings.secret)
                         .accessibilityLabel("Clash 控制接口密钥，可选")
                 }.frame(width: 104)
                 Button(model.isCheckingGuardController ? "检查中…" : "检查 TUN") {
@@ -190,12 +224,39 @@ extension ContentView {
     }
 
     private var notificationTools: some View {
-        SettingsSection(title: "通知与提醒", symbol: "bell", status: notifications.status) {
-            PreferenceRow(title: "全部 Codex 任务结束时通知", detail: completionDetail, enabled: $model.notifyWhenTasksFinish)
+        SettingsSection(title: "通知与提醒", symbol: "bell", status: notifications.status, spacing: 9) {
+            PreferenceRow(title: "代理异常与恢复", detail: "官网连续 \(ProxyHealth.failureThreshold) 次连接失败时提醒，恢复后再通知。", enabled: $model.preferences.notifyProxyChanges)
                 .disabled(model.settingsStorageError != nil)
+                .onChange(of: model.preferences.notifyProxyChanges) { if $0 && notifications.canRequestAuthorization { notifications.requestAuthorization() } }
+                .help(proxyNotificationDetail)
+            if model.preferences.notifyProxyChanges && !notifications.authorized {
+                Text("需开启系统通知才能收到代理提醒。").note()
+            } else if model.preferences.notifyProxyChanges && model.preferences.serviceCheckMinutes == .manual {
+                HStack {
+                    Text(proxyNotificationDetail).note()
+                    Spacer()
+                    Button("前往运行监控") { model.selectedPage = .monitor }
+                        .controlSize(.small).help("在服务连通性中设置定时检测")
+                }
+            } else if model.preferences.notifyProxyChanges && model.proxyHealth.failures > 0 {
+                InlineWarning(message: proxyNotificationDetail)
+            } else if model.preferences.notifyProxyChanges {
+                Text(proxyNotificationDetail).note()
+            }
+            Divider()
+            PreferenceRow(title: "全部 Codex 任务结束", detail: completionDetail, enabled: $model.preferences.notifyWhenTasksFinish)
+                .disabled(model.settingsStorageError != nil)
+                .onChange(of: model.preferences.notifyWhenTasksFinish) { if $0 && notifications.canRequestAuthorization { notifications.requestAuthorization() } }
                 .help("本机任务全部完成或中断时通知一次，进程退出不算完成。")
+            PreferenceRow(title: "Codex 等待审批或输入", detail: "", enabled: $attentionAlerts)
+                .onChange(of: attentionAlerts) { if $0 && notifications.canRequestAuthorization { notifications.requestAuthorization() } }
+                .help("仅在运行中的任务明确请求审批或输入时通知，不以无输出时间推断。")
+            PreferenceRow(title: "工具连续失败 3 次", detail: "", enabled: $toolFailureAlerts)
+                .onChange(of: toolFailureAlerts) { if $0 && notifications.canRequestAuthorization { notifications.requestAuthorization() } }
+                .help("同一轮任务连续失败时只通知一次，成功后重新计数。")
+            Divider()
             HStack {
-                if !notifications.authorized { Button("开启系统通知") { notifications.requestAuthorization() } }
+                if notifications.canRequestAuthorization { Button("开启系统通知") { notifications.requestAuthorization() } }
                 Button("通知设置…") { notifications.openNotificationSettings() }
                 Spacer()
                 Button("测试守护提醒") { ProxyAppDelegate.shared?.presentGuardNotice(.preview) }
@@ -204,55 +265,79 @@ extension ContentView {
         }
     }
 
+    private var proxyNotificationDetail: String {
+        if model.preferences.serviceCheckMinutes == .manual { return "已选「仅手动」，收起后暂停检测。" }
+        guard model.preferences.notifyProxyChanges else { return "开启后，收起到菜单栏仍\(model.preferences.serviceCheckMinutes.title)检查官网。" }
+        let failures = model.proxyHealth.failures
+        if failures > 0 && failures < ProxyHealth.failureThreshold { return "连续失败 \(failures) / \(ProxyHealth.failureThreshold) 次" }
+        if !notifications.proxyStatus.isEmpty { return notifications.proxyStatus }
+        return "收起后\(model.preferences.serviceCheckMinutes.title)仅检查官网。"
+    }
+
     private var completionDetail: String {
-        if !model.notifyWhenTasksFinish { return "全部完成或中断后通知一次。" }
+        if !model.preferences.notifyWhenTasksFinish { return "全部完成或中断后通知一次。" }
         return notifications.authorized ? notifications.completionStatus : "需开启系统通知才能收到任务提醒。"
     }
 
-    var toolsPage: some View {
+    var settingsPage: some View {
         HStack(alignment: .top, spacing: 14) {
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 clientTools
                 startupTools
             }.frame(maxWidth: .infinity)
-            VStack(spacing: 14) {
-                environmentTools
+            VStack(spacing: 12) {
                 configurationTools
+                LocalMonitorSettings()
                 diagnosticTools
             }.frame(maxWidth: .infinity)
-        }
+        }.fixedSize(horizontal: false, vertical: true)
     }
 
     private var startupTools: some View {
-        SettingsSection(title: "窗口与菜单栏", symbol: "macwindow", spacing: 15) {
+        SettingsSection(title: "窗口与菜单栏", symbol: "macwindow", spacing: 12) {
             PreferenceRow(title: "开机自启", detail: loginStartup.status, enabled: Binding(get: { loginStartup.enabled }, set: { loginStartup.setEnabled($0) }))
             if loginStartup.requiresApproval { Button("登录项设置") { loginStartup.openSystemSettings() } }
             Group {
-                PreferenceRow(title: "静默启动", detail: "启动后仅显示菜单栏图标。", enabled: $model.startHidden)
-                PreferenceRow(title: "关闭时收起到菜单栏", detail: model.closeToMenuBar ? "关窗后继续运行，按 ⌘Q 退出。" : "关闭即退出，停止守护和自动保活，手动保活继续。", enabled: $model.closeToMenuBar)
+                PreferenceRow(title: "静默启动", detail: "启动后仅显示菜单栏图标。", enabled: $model.preferences.startHidden)
+                PreferenceRow(title: "关闭时收起到菜单栏", detail: model.preferences.closeToMenuBar ? "关窗后继续运行，按 ⌘Q 退出。" : "关闭即退出，停止守护和自动保活，手动保活继续。", enabled: $model.preferences.closeToMenuBar)
                 Divider()
                 HStack {
                     Text("菜单栏样式").fontWeight(.medium)
                     Spacer()
-                    Picker("菜单栏样式", selection: $model.trayStyle) {
+                    Picker("菜单栏样式", selection: $model.preferences.trayStyle) {
                         Text("面板").tag(TrayStyle.panel)
                         Text("菜单").tag(TrayStyle.menu)
                     }.labelsHidden().pickerStyle(.segmented).frame(width: 130)
                 }
             }.disabled(model.settingsStorageError != nil)
+            HStack {
+                Text("菜单栏显示").fontWeight(.medium)
+                Spacer()
+                Picker("菜单栏显示", selection: $menuMetric) {
+                    Text("仅图标").tag("icon")
+                    Text("任务数量").tag("tasks")
+                    Text("输出速度").tag("speed")
+                    Text("剩余额度").tag("quota")
+                }.labelsHidden().frame(width: 130).help("空闲时恢复仅图标；估算速度以 ≈ 标记。")
+            }
         }
     }
 
-    private var environmentTools: some View {
-        SettingsSection(title: "Codex 环境变量", symbol: "terminal") {
-            PreferenceRow(title: "自动同步代理和跳过规则", detail: "修改后写入 .env，重启 ChatGPT 或 CLI 后生效。", enabled: $model.autoSyncCodexEnvironment)
-                .disabled(model.settingsStorageError != nil || model.isUpdatingCodexEnvironment)
-            Divider()
+    var environmentTools: some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
+                SectionHeading(title: "Codex 环境变量", symbol: "terminal")
+                Spacer(minLength: 8)
+                Toggle("自动同步", isOn: $model.preferences.autoSyncCodexEnvironment)
+                    .font(.callout).toggleStyle(.switch).controlSize(.small)
+                    .disabled(model.settingsStorageError != nil || model.isUpdatingCodexEnvironment)
+                    .help("代理和跳过规则变更后自动写入 .env，重启 ChatGPT 或 CLI 后生效。")
+            }
+            HStack(spacing: 8) {
                 Text(model.displayCodexEnvironmentPath).font(.callout).lineLimit(1).truncationMode(.middle)
                     .textSelection(.enabled).help(model.displayCodexEnvironmentPath)
                 Spacer(minLength: 0)
-                Button("在 Finder 显示") {
+                Button {
                     do {
                         let file = try codexHomeURL().appendingPathComponent(".env")
                         guard FileManager.default.fileExists(atPath: file.path) else {
@@ -261,17 +346,18 @@ extension ContentView {
                         }
                         NSWorkspace.shared.activateFileViewerSelecting([file])
                     } catch { model.showError(error.localizedDescription) }
-                }
+                } label: {
+                    Image(systemName: "folder")
+                }.accessibilityLabel("在 Finder 显示 .env").help("在 Finder 显示 .env")
                 Button(model.isUpdatingCodexEnvironment ? "更新中…" : "创建 / 更新") {
                     Task { await model.createOrUpdateCodexEnvironment() }
                 }.disabled(model.isBusy).help("保留非代理配置，修改前自动备份。")
             }
-            if model.environmentSyncStatus.isEmpty {
-                Text("仅改写代理变量，修改前自动备份。").note()
-            } else {
-                Text(model.environmentSyncStatus).font(.callout).foregroundStyle(model.environmentSyncFailed ? Color.red : Color.supportingText).textSelection(.enabled)
-            }
+            Text(model.environmentSyncStatus.isEmpty ? "仅同步代理变量，自动备份；重启 ChatGPT 或 CLI 后生效。" : model.environmentSyncStatus)
+                .font(.callout).foregroundStyle(model.environmentSyncFailed ? Color.red : Color.supportingText)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
         }
+        .padding(12).frame(maxWidth: .infinity, alignment: .topLeading).settingsSurface()
     }
 
     private var clientTools: some View {
@@ -330,7 +416,7 @@ extension ContentView {
                 Spacer(minLength: 0)
                 Button("选择重置项…") {
                     if let saved = model.savedSettings {
-                        model.pendingReset = ProxyReset(original: saved, rules: model.bypassEntries)
+                        model.pendingReset = ProxyReset(original: saved, rules: model.preferences.bypassEntries)
                     }
                 }
                 .disabled(model.isBusy || model.savedSettings == nil)

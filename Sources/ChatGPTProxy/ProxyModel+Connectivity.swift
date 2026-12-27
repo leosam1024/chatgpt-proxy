@@ -4,14 +4,16 @@ enum PortProbeState {
     case unknown
     case checking
     case open
+    case listening
     case closed
 
     var label: String {
         switch self {
         case .unknown: return "未探测"
         case .checking: return "探测中"
-        case .open: return "HTTP 可用"
-        case .closed: return "未通过官网检测"
+        case .open: return "官网可达"
+        case .listening: return "已连接 · 上游未通"
+        case .closed: return "连接未成功"
         }
     }
 }
@@ -95,18 +97,21 @@ extension ProxyBypassDecision {
 
 extension ProxyModel {
     var displayedProxyPortGroups: [ProxyPortGroup] {
-        guard let port = Int(proxyPort), (1...65535).contains(port), !commonProxyPorts.contains(port) else { return proxyPortGroups }
+        guard let port = Int(preferences.proxyPort), (1...65535).contains(port), !commonProxyPorts.contains(port) else { return proxyPortGroups }
         return proxyPortGroups + [ProxyPortGroup(name: "自定义", ports: [port])]
     }
 
     var currentProxyIdentity: ProxyProbeIdentity {
-        ProxyProbeIdentity(host: normalizedProxyHost(from: proxyHost)?.lowercased(), port: Int(proxyPort).flatMap { (1...65535).contains($0) ? $0 : nil })
+        ProxyProbeIdentity(host: normalizedProxyHost(from: preferences.proxyHost)?.lowercased(), port: Int(preferences.proxyPort).flatMap { (1...65535).contains($0) ? $0 : nil })
     }
 
     func synchronizeProxyIdentity(cancelNetwork: Bool = true) {
         let identity = currentProxyIdentity
         guard observedProxyIdentity != identity else { return }
-        if cancelNetwork { cancelNetworkOperation() }
+        if cancelNetwork {
+            cancelNetworkOperation()
+            if observedProxyIdentity != nil { showStatus("") }
+        }
         exitIPReport = nil
         if observedProxyIdentity?.host != identity.host {
             portResults = [:]
@@ -124,6 +129,7 @@ extension ProxyModel {
 
     func hideWindow() {
         guard windowVisible else { return }
+        inspectedService = nil
         windowVisible = false
         cancelNetworkOperation()
     }
@@ -134,9 +140,9 @@ extension ProxyModel {
     }
 
     var scheduledServices: [ServiceKind] {
-        guard windowVisible || notifyProxyChanges, automaticServiceSchedule.isDue(every: serviceCheckInterval),
-              let proxy = installerProxyConfiguration, bypassEntries.allSatisfy(isValidBypassEntry) else { return [] }
-        let websiteDue = backgroundWebsiteSchedule.isDue(every: serviceCheckInterval)
+        guard windowVisible || preferences.notifyProxyChanges, automaticServiceSchedule.isDue(every: preferences.serviceCheckMinutes),
+              let proxy = installerProxyConfiguration, preferences.bypassEntries.allSatisfy(isValidBypassEntry) else { return [] }
+        let websiteDue = backgroundWebsiteSchedule.isDue(every: preferences.serviceCheckMinutes)
         if !windowVisible { return websiteDue ? [.website] : [] }
         // A one-minute schedule must not skip four probes because the launch cache lasts five minutes.
         let needsWebsite = websiteDue || connectivityCache.checkedAt(host: proxy.host, port: proxy.port) == nil
@@ -144,29 +150,31 @@ extension ProxyModel {
     }
 
     var defersServiceChecks: Bool {
-        isLaunching || isUpdatingCodexEnvironment || hasPendingDialog
+        isLaunching || isUpdatingCodexEnvironment || hasPendingDialog || isNetworkSettling || isNetworkSuspended
     }
 
     func checkExitIP() async {
+        await waitForStableNetwork()
         let identity = currentProxyIdentity
-        guard !isCheckingExitIP, !Task.isCancelled, let host = identity.host, let port = identity.port else { return }
+        let revision = networkRevision
+        guard !isCheckingExitIP, !Task.isCancelled, !isNetworkSuspended, let host = identity.host, let port = identity.port else { return }
         isCheckingExitIP = true
         defer { isCheckingExitIP = false }
         async let direct = ExitIPResult.query(route: .direct)
         async let proxy = ExitIPResult.query(route: .proxy(host: host, port: port))
         let report = await ExitIPReport(direct: direct, proxy: proxy)
-        guard !Task.isCancelled, currentProxyIdentity == identity else { return }
+        guard !Task.isCancelled, currentProxyIdentity == identity, networkRevision == revision else { return }
         exitIPReport = report
     }
 
     func scheduleNextServiceCheck() {
         serviceCheckTimer?.invalidate()
         serviceCheckTimer = nil
-        guard settingsLoaded, !isCheckingNetwork, !defersServiceChecks, serviceCheckInterval != .manual,
-              windowVisible || notifyProxyChanges, settingsStorageError == nil,
-              installerProxyConfiguration != nil, bypassEntries.allSatisfy(isValidBypassEntry) else { return }
-        let delay = automaticServiceSchedule.delay(every: serviceCheckInterval)
-        let wait = windowVisible ? delay : max(delay, backgroundWebsiteSchedule.delay(every: serviceCheckInterval))
+        guard settingsLoaded, !isCheckingNetwork, !defersServiceChecks, preferences.serviceCheckMinutes != .manual,
+              windowVisible || preferences.notifyProxyChanges, settingsStorageError == nil,
+              installerProxyConfiguration != nil, preferences.bypassEntries.allSatisfy(isValidBypassEntry) else { return }
+        let delay = automaticServiceSchedule.delay(every: preferences.serviceCheckMinutes)
+        let wait = windowVisible ? delay : max(delay, backgroundWebsiteSchedule.delay(every: preferences.serviceCheckMinutes))
         let timer = Timer(fire: Date().addingTimeInterval(max(5, wait)), interval: 0, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkServicesAutomaticallyIfDue() }
         }
@@ -180,9 +188,9 @@ extension ProxyModel {
         guard settingsLoaded, !isCheckingNetwork, !defersServiceChecks, settingsStorageError == nil else { return }
         if windowVisible && needsInitialPortProbe {
             needsInitialPortProbe = false
-            if !hasManuallySavedProxySettings {
+            if !preferences.hasManuallySavedProxySettings {
                 automaticServiceSchedule.postpone()
-                startNetworkOperation { [self] in await probeCandidatePorts(isAutomatic: true) }
+                startNetworkOperation(.initialPorts) { [self] in await probeCandidatePorts() }
                 return
             }
         }
@@ -190,12 +198,12 @@ extension ProxyModel {
         guard !kinds.isEmpty else { return }
         // A background website probe refreshes the launch cache, not the full service schedule.
         if windowVisible { automaticServiceSchedule.postpone() }
-        startNetworkOperation(automatic: true) { [self] in await checkServices(kinds, reportSummary: false, includeExitIP: windowVisible) }
+        startNetworkOperation(.scheduled) { [self] in await checkServices(kinds, reportSummary: false, includeExitIP: windowVisible) }
     }
 
     var customProviderBypassDecision: ProxyBypassDecision {
         guard let customProviderBaseURL else { return .unknown }
-        return proxyBypassDecision(url: customProviderBaseURL, entries: bypassEntries)
+        return proxyBypassDecision(url: customProviderBaseURL, entries: preferences.bypassEntries)
     }
 
     func refreshProviderAfterExternalChange() {
@@ -220,6 +228,8 @@ extension ProxyModel {
     func loadCustomProviderConfiguration() {
         let value = loadProviderEndpoint()
         if provider != value {
+            if inspectedService == .custom { inspectedService = nil }
+            if let provider, bypassPreviewAddress == provider.url { bypassPreviewAddress = "" }
             provider = value
             lastFullServiceCheck = nil
             history[.custom] = nil
@@ -231,36 +241,39 @@ extension ProxyModel {
         }
     }
 
-    func startNetworkOperation(automatic: Bool = false, _ operation: @escaping @MainActor () async -> Void) {
+    func startNetworkOperation(_ kind: NetworkOperation = .manual, _ operation: @escaping @MainActor () async -> Void) {
         guard !isBusy else { return }
         if isAutomaticServiceCheck { cancelNetworkOperation() }
-        isAutomaticServiceCheck = automatic
         let identifier = UUID()
         networkOperationID = identifier
-        isCheckingNetwork = true
+        networkOperation = kind
         networkTask = Task {
             guard !Task.isCancelled, networkOperationID == identifier else { return }
             await operation()
             guard networkOperationID == identifier else { return }
-            isProbingPorts = false
-            isAutomaticServiceCheck = false
-            isCheckingNetwork = false
+            networkOperation = .idle
             networkTask = nil
+            if pendingProviderRefresh { refreshProviderAfterExternalChange() }
             scheduleNextServiceCheck()
         }
     }
 
     func cancelNetworkOperation(reportStatus: Bool = false) {
+        if isCheckingNetwork && !isAutomaticServiceCheck && !isLaunching && !statusIsError { showStatus("") }
         networkTask?.cancel()
         networkOperationID = UUID()
         networkTask = nil
-        isAutomaticServiceCheck = false
-        isCheckingNetwork = false
-        isProbingPorts = false
+        networkOperation = .idle
         checkingServices.removeAll()
+        if pendingProviderRefresh {
+            Task { [weak self] in
+                guard let self, self.pendingProviderRefresh else { return }
+                self.refreshProviderAfterExternalChange()
+            }
+        }
         if reportStatus {
             automaticServiceSchedule.postpone()
-            showStatus(serviceCheckInterval == .manual ? "检测已取消。" : "检测已取消，\(serviceCheckInterval.rawValue) 分钟后再自动检测。")
+            showStatus(preferences.serviceCheckMinutes == .manual ? "检测已取消。" : "检测已取消，\(preferences.serviceCheckMinutes.rawValue) 分钟后再自动检测。")
         }
         scheduleNextServiceCheck()
     }
@@ -273,7 +286,7 @@ extension ProxyModel {
         serviceResults[.website] = result
         portResults[port] = result
         history[.website, default: ServiceHistory()].record(result)
-        if notifyProxyChanges, proxyHealth.record(reachable: result.isReachable) {
+        if preferences.notifyProxyChanges, proxyHealth.record(reachable: result.isReachable) {
             ProxyAppDelegate.shared?.guardNotifications.sendProxyChange(reachable: result.isReachable)
         }
     }
@@ -288,23 +301,31 @@ extension ProxyModel {
         return result.isReachable ? .reachable : .unreachable
     }
 
+    var monitoredServices: [ServiceKind] {
+        var kinds: [ServiceKind] = [.website, .codex, .api]
+        if provider != nil { kinds.append(.custom) }
+        return kinds
+    }
+
+    func monitoredRoute(_ kind: ServiceKind) -> ServiceKind? {
+        kind == .custom ? customProviderBypassDecision.preferredRoute : kind
+    }
+
+    func monitoredState(_ kind: ServiceKind) -> ServiceAccessState {
+        if let route = monitoredRoute(kind) { return serviceState(route) }
+        let proxy = serviceState(.custom)
+        return proxy == serviceState(.customDirect) ? proxy : .unknown
+    }
+
     var serviceOverview: (reachable: Int, failed: Int, total: Int) {
-        var states = [serviceState(.website), serviceState(.codex), serviceState(.api)]
-        if customProviderBaseURL != nil {
-            if let route = customProviderBypassDecision.preferredRoute {
-                states.append(serviceState(route))
-            } else {
-                let proxy = serviceState(.custom)
-                states.append(proxy == serviceState(.customDirect) ? proxy : .unknown)
-            }
-        }
+        let states = monitoredServices.map(monitoredState)
         return (states.filter { $0 == .reachable }.count, states.filter { $0 == .unreachable }.count, states.count)
     }
 
     func portState(_ port: Int) -> PortProbeState {
         if isProbingPorts { return .checking }
         guard let result = portResults[port] else { return .unknown }
-        return result.isReachable ? .open : .closed
+        return result.isReachable ? .open : result.connectionEstablished ? .listening : .closed
     }
 
     func serviceURL(_ kind: ServiceKind) -> String? {
@@ -316,51 +337,57 @@ extension ProxyModel {
         }
     }
 
-    func probeCandidatePorts(isAutomatic: Bool) async {
-        loadCustomProviderConfiguration()
-        guard let host = normalizedProxyHost(from: proxyHost) else {
+    func checkAllServices() {
+        startNetworkOperation { [self] in await checkServices(ServiceKind.allCases) }
+    }
+
+    func probeCandidatePorts() async {
+        let isAutomatic = networkOperation == .initialPorts
+        await waitForStableNetwork()
+        guard !Task.isCancelled, !isNetworkSuspended else { return }
+        guard let host = normalizedProxyHost(from: preferences.proxyHost) else {
             showError("代理地址格式不正确，无法探测端口。")
             return
         }
         let initialIdentity = currentProxyIdentity
+        let revision = networkRevision
         let selectedPort = initialIdentity.port
         let candidates = displayedProxyPortGroups.flatMap(\.ports)
-        isProbingPorts = true
         connectivityCache.invalidate()
         showStatus(isAutomatic ? "首次启动，正在通过常用 HTTP 代理端口检测网络…" : "正在检测常用端口及当前端口…")
         let results = await probeHTTPProxyPorts(host: host, ports: candidates)
-        guard !Task.isCancelled, currentProxyIdentity == initialIdentity else { return }
+        guard !Task.isCancelled, currentProxyIdentity == initialIdentity, networkRevision == revision else { return }
         portResults = results
-        isProbingPorts = false
         let available = candidates.filter { results[$0]?.isReachable == true }
-        if isAutomatic, !hasManuallySavedProxySettings, !available.contains(selectedPort ?? -1), let first = available.first {
-            proxyPort = String(first)
-        } else if isAutomatic && selectedPort == nil { proxyPort = defaultProxyPort }
-        synchronizeProxyIdentity(cancelNetwork: false)
-        if isAutomatic && autoSyncCodexEnvironment { scheduleCodexEnvironmentSync() }
-
+        if isAutomatic, !preferences.hasManuallySavedProxySettings, !available.contains(selectedPort ?? -1), let first = available.first {
+            preferences.proxyPort = String(first)
+        } else if isAutomatic && selectedPort == nil { preferences.proxyPort = defaultProxyPort }
+        networkOperation = .manual
         guard let current = currentProxyIdentity.port, let result = results[current] else {
             showStatus(available.isEmpty ? "未找到能连通 ChatGPT 官网的端口，请检查代理设置。" : "探测完成，请选择可用端口或输入端口号。")
             return
         }
         recordWebsiteResult(result, host: host, port: current)
         // API hosts can work even when the website is blocked; never invent their result.
-        await checkServices([.codex, .api, .custom, .customDirect], reportSummary: false, websiteAlreadyChecked: true, includeExitIP: isAutomatic && serviceCheckInterval != .manual)
-        guard !Task.isCancelled else { return }
+        await checkServices([.codex, .api, .custom, .customDirect], reportSummary: false, websiteAlreadyChecked: true, includeExitIP: isAutomatic && preferences.serviceCheckMinutes != .manual)
+        guard !Task.isCancelled, networkRevision == revision else { return }
         let ports = available.map(String.init).joined(separator: " · ")
         if available.isEmpty {
-            showError("未找到能连通 ChatGPT 官网的代理端口；已保留 \(proxyPort)。各 API 的独立检测结果见右侧。")
+            showError("未找到能访问官网的端口，已保留 \(preferences.proxyPort)。可在「运行监控」查看各服务结果。")
         } else {
-            showStatus("可用端口：\(ports)。当前选择 \(proxyPort)\(hasManuallySavedProxySettings ? "（已锁定）" : "")；HTTP 状态和延时见右侧。")
+            showStatus("可用端口：\(ports)。当前选择 \(preferences.proxyPort)\(preferences.hasManuallySavedProxySettings ? "（已锁定）" : "")。")
         }
-        appendLauncherLog("端口检测完成，可用：\(ports)，当前：\(proxyPort)")
+        appendLauncherLog("端口检测完成，可用：\(ports)，当前：\(preferences.proxyPort)")
     }
 
     func checkServices(_ kinds: [ServiceKind], reportSummary: Bool = true, websiteAlreadyChecked: Bool = false, includeExitIP: Bool = false) async {
+        await waitForStableNetwork()
+        guard !Task.isCancelled, !isNetworkSuspended else { return }
         if kinds.contains(.custom) || kinds.contains(.customDirect) { loadCustomProviderConfiguration() }
         guard let configuration = validatedConfiguration() else { return }
         let identity = currentProxyIdentity
         let identifier = networkOperationID
+        let revision = networkRevision
         let providerURL = customProviderBaseURL
         let endpoints = kinds.compactMap { kind in serviceURL(kind).map { (kind, $0) } }
         guard !endpoints.isEmpty else { showStatus("未找到有效的自定义 Provider，已隐藏该项。"); return }
@@ -378,7 +405,7 @@ extension ProxyModel {
                 }
             }
             for await (kind, result) in group {
-                guard !Task.isCancelled, networkOperationID == identifier, currentProxyIdentity == identity else { continue }
+                guard !Task.isCancelled, networkOperationID == identifier, currentProxyIdentity == identity, networkRevision == revision else { continue }
                 guard kind != .custom && kind != .customDirect || customProviderBaseURL == providerURL else { continue }
                 if kind == .website { recordWebsiteResult(result, host: configuration.host, port: configuration.port) }
                 else {
@@ -392,8 +419,8 @@ extension ProxyModel {
             }
         }
         await exitCheck
+        guard !Task.isCancelled, networkOperationID == identifier, currentProxyIdentity == identity, networkRevision == revision else { return }
         if !logEntries.isEmpty { appendLauncherLog(logEntries.joined(separator: "；")) }
-        guard !Task.isCancelled, networkOperationID == identifier, currentProxyIdentity == identity else { return }
         if kinds.contains(.codex) && kinds.contains(.api) {
             if websiteAlreadyChecked || kinds.contains(.website) { lastFullServiceCheck = Date() }
             automaticServiceSchedule.postpone()

@@ -91,6 +91,7 @@ func runProxySettingsFileTests() throws {
     guard (attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600 else { throw NSError(domain: suite, code: 4) }
     var object = try JSONSerialization.jsonObject(with: data) as! [String: Any]
     object["futureField"] = ["value": 42]
+    object["launchGuard"] = ["enabled": false, "controller": "http://127.0.0.1:9090", "secret": "", "futureOption": 42]
     object["hasAddedPrivateNetworkBypassV1"] = true
     object["hasAddedDomesticModelBypassV1"] = false
     object["hasManuallySavedProxySettings"] = true
@@ -102,6 +103,7 @@ func runProxySettingsFileTests() throws {
     guard cleaned.hasManuallySavedProxySettings, cleaned.bypassList == ["custom.example", "*.custom.test"],
           cleaned.proxyHost == "custom", cleaned.proxyPort == "7890",
           (cleanedObject["futureField"] as? [String: Int])?["value"] == 42,
+          (cleanedObject["launchGuard"] as? [String: Any])?["futureOption"] as? Int == 42,
           ["hasAddedPrivateNetworkBypassV1", "hasAddedDomesticModelBypassV1"].allSatisfy({ cleanedObject[$0] == nil }),
           cleanedData.last == 10, String(data: cleanedData, encoding: .utf8)?.contains("\n  ") == true else { throw NSError(domain: suite, code: 10) }
     object = cleanedObject

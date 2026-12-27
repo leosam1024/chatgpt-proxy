@@ -9,6 +9,7 @@ private let proxyNotificationID = "chatgpt-proxy-change"
 final class GuardSystemNotifications: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     @Published private(set) var status = "正在检查通知权限"
     @Published private(set) var authorized = false
+    @Published private(set) var canRequestAuthorization = false
     @Published private(set) var completionStatus = "尚未发送任务结束通知"
     @Published private(set) var proxyStatus = ""
     private let center = UNUserNotificationCenter.current()
@@ -19,12 +20,11 @@ final class GuardSystemNotifications: NSObject, ObservableObject, UNUserNotifica
     }
 
     func refresh() {
-        center.getNotificationSettings { [weak self] settings in
-            DispatchQueue.main.async { self?.updateStatus(settings) }
-        }
+        Task { updateStatus(await center.notificationSettings()) }
     }
 
     private func updateStatus(_ settings: UNNotificationSettings) {
+        canRequestAuthorization = settings.authorizationStatus == .notDetermined
         switch settings.authorizationStatus {
         case .authorized, .provisional, .ephemeral:
             authorized = settings.alertSetting == .enabled && settings.alertStyle != .none
@@ -42,15 +42,13 @@ final class GuardSystemNotifications: NSObject, ObservableObject, UNUserNotifica
     }
 
     func requestAuthorization() {
-        center.requestAuthorization(options: [.alert, .sound]) { [weak self] _, error in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if let error {
-                    self.authorized = false
-                    self.status = "通知授权失败：\(error.localizedDescription)"
-                } else {
-                    self.refresh()
-                }
+        Task {
+            do {
+                _ = try await center.requestAuthorization(options: [.alert, .sound])
+                updateStatus(await center.notificationSettings())
+            } catch {
+                authorized = false
+                status = "通知授权失败：\(error.localizedDescription)"
             }
         }
     }
@@ -76,6 +74,16 @@ final class GuardSystemNotifications: NSObject, ObservableObject, UNUserNotifica
             } catch {
                 status = "启动守护提醒改用浮窗，通知发送失败：\(error.localizedDescription)"
                 completion(false)
+            }
+        }
+    }
+
+    func sendTaskAttention(_ summary: String) {
+        Task {
+            do {
+                _ = try await submit(identifier: "codex-task-attention", title: "Codex 任务需要关注", body: summary + "。点击查看运行监控。")
+            } catch {
+                status = "任务提醒发送失败：\(error.localizedDescription)"
             }
         }
     }
@@ -107,6 +115,31 @@ final class GuardSystemNotifications: NSObject, ObservableObject, UNUserNotifica
         }
     }
 
+    private var sendingQuota = false
+
+    func checkQuota(_ quotas: [CodexQuotaMetric]) {
+        guard !sendingQuota, authorized else { return }
+        let key = "codexNotifiedResets"
+        let now = Date()
+        var sent = (UserDefaults.standard.array(forKey: key) as? [Date] ?? []).filter { $0 > now }
+        let low = quotas.filter { window in
+            guard let reset = window.resetsAt else { return false }
+            return window.usedPercent > 90 && reset > now && !sent.contains(reset)
+        }
+        guard !low.isEmpty else { return }
+        let body = low.map { $0.name + String(format: "剩余 %.1f%%", max(0, 100 - $0.usedPercent)) }.joined(separator: " · ")
+        sendingQuota = true
+        Task {
+            defer { sendingQuota = false }
+            do {
+                if try await submit(identifier: "codex-quota", title: low.first?.provider == "login" ? "ChatGPT 登录账号额度不足 10%" : "Codex 额度不足 10%", body: body) {
+                    sent.append(contentsOf: low.compactMap(\.resetsAt))
+                    UserDefaults.standard.set(sent, forKey: key)
+                }
+            } catch { status = "额度提醒发送失败：\(error.localizedDescription)" }
+        }
+    }
+
     func openNotificationSettings() {
         let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications")!
         if !NSWorkspace.shared.open(url) { status = "无法打开系统设置，请手动前往系统设置 → 通知" }
@@ -117,12 +150,19 @@ final class GuardSystemNotifications: NSObject, ObservableObject, UNUserNotifica
         completionHandler([.banner, .list, .sound])
     }
 
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
-                                              withCompletionHandler completionHandler: @escaping () -> Void) {
-        let isProxyNotice = response.notification.request.identifier == proxyNotificationID
-        DispatchQueue.main.async {
-            ProxyAppDelegate.shared?.showPage(isProxyNotice ? .connection : .protection)
-            completionHandler()
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        let identifier = response.notification.request.identifier
+        await MainActor.run {
+            let app = ProxyAppDelegate.shared
+            switch identifier {
+            case proxyNotificationID:
+                app?.showPage(.monitor)
+                app?.model.inspectedService = .website
+            case "codex-quota", "chatgpt-tasks-finished", "codex-task-attention":
+                app?.showPage(.monitor)
+            default:
+                app?.showPage(.protection)
+            }
         }
     }
 }

@@ -20,6 +20,16 @@ struct ApplicationHost: Sendable {
         var length = MemoryLayout<Int32>.size
         return sysctlbyname(name, &value, &length, nil, 0) == 0 && value == 1
     }
+
+    var versionComponents: [Int] {
+        [operatingSystemVersion.majorVersion, operatingSystemVersion.minorVersion, operatingSystemVersion.patchVersion]
+    }
+
+    func selectedArchitecture(in architectures: [Int], requiresNativeExecution: Bool) -> (cpu: Int, name: String)? {
+        if supportsARM64 && architectures.contains(appleSiliconArchitecture) { return (appleSiliconArchitecture, "arm64") }
+        guard architectures.contains(intelArchitecture), !supportsARM64 || !requiresNativeExecution else { return nil }
+        return (intelArchitecture, "x86_64")
+    }
 }
 
 struct ChatGPTInstallation: Sendable {
@@ -45,10 +55,15 @@ enum ExecutableCompatibilityError: LocalizedError {
     var errorDescription: String? { "无法确认可执行文件的 macOS 最低版本，请重新安装应用。" }
 }
 
-private func systemVersionComponents(_ value: String) -> [Int]? {
-    let parts = value.split(separator: ".", omittingEmptySubsequences: false)
-    guard (1...3).contains(parts.count), parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) && Int($0) != nil }) else { return nil }
-    return parts.compactMap { Int($0) } + Array(repeating: 0, count: 3 - parts.count)
+func systemVersionComponents(_ value: String) -> [Int]? {
+    let parts = value.split(separator: ".", maxSplits: 3, omittingEmptySubsequences: false)
+    guard (1...3).contains(parts.count) else { return nil }
+    var result = [0, 0, 0]
+    for (index, part) in parts.enumerated() {
+        guard part.allSatisfy({ $0.isASCII && $0.isNumber }), let number = Int(part) else { return nil }
+        result[index] = number
+    }
+    return result
 }
 
 func effectiveMinimumSystemVersion(executableURL: URL, architecture: Int, plistMinimum: String?) throws -> String {
@@ -138,25 +153,20 @@ func machOMinimumSystemVersion(executableURL: URL, architecture: Int) throws -> 
 }
 
 func chatGPTCompatibilityIssue(architectures: [Int], minimumSystemVersion: String?, requiresNativeExecution: Bool = false, host: ApplicationHost) -> String? {
-    let hasIntel = architectures.contains(intelArchitecture)
-    let hasAppleSilicon = architectures.contains(appleSiliconArchitecture)
-    if host.supportsARM64 {
-        if !hasAppleSilicon && (!hasIntel || requiresNativeExecution) {
+    guard host.selectedArchitecture(in: architectures, requiresNativeExecution: requiresNativeExecution) != nil else {
+        if host.supportsARM64 {
             return "已安装的 ChatGPT 不支持这台 Mac 的 Apple Silicon 芯片，请安装支持 Apple Silicon 的客户端。"
         }
-    } else if !hasIntel {
-        return hasAppleSilicon
+        return architectures.contains(appleSiliconArchitecture)
             ? "此 ChatGPT 客户端仅支持 Apple Silicon（M 系列），无法在 Intel Mac 上运行。代理工具和 Codex .env 功能仍可使用。"
             : "已安装的 ChatGPT 不包含 Intel 64 位程序，无法在这台 Mac 上运行。"
     }
 
     if let minimumSystemVersion {
-        let components = minimumSystemVersion.split(separator: ".", omittingEmptySubsequences: false)
-        guard (1...3).contains(components.count), components.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }), components.allSatisfy({ Int($0) != nil }) else {
+        guard let required = systemVersionComponents(minimumSystemVersion) else {
             return "无法识别已安装 ChatGPT 的最低系统版本，请重新安装客户端。"
         }
-        let required = components.compactMap { Int($0) } + Array(repeating: 0, count: 3 - components.count)
-        let current = [host.operatingSystemVersion.majorVersion, host.operatingSystemVersion.minorVersion, host.operatingSystemVersion.patchVersion]
+        let current = host.versionComponents
         if current.lexicographicallyPrecedes(required) {
             return "已安装的 ChatGPT 需要 macOS \(minimumSystemVersion) 或更高版本；这台 Mac 当前为 macOS \(current.map(String.init).joined(separator: "."))。代理工具本身支持 macOS 12 及以上。"
         }
@@ -172,28 +182,33 @@ func discoverChatGPTInstallation(candidateURLs: [URL]? = nil, host: ApplicationH
     let installations = candidates.compactMap { candidate -> ChatGPTInstallation? in
         let applicationURL = candidate.standardizedFileURL.resolvingSymlinksInPath()
         // Bundle caches metadata; installers replace this directory while our UI remains open.
-        guard let infoData = try? Data(contentsOf: applicationURL.appendingPathComponent("Contents/Info.plist")),
+        let infoURL = applicationURL.appendingPathComponent("Contents/Info.plist")
+        guard let values = try? infoURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true, let infoSize = values.fileSize, infoSize <= 4 * 1024 * 1024,
+              let infoData = try? Data(contentsOf: infoURL),
               let info = try? PropertyListSerialization.propertyList(from: infoData, options: [], format: nil) as? [String: Any],
               let identifier = info["CFBundleIdentifier"] as? String, chatGPTBundleIdentifiers.contains(identifier),
               let executableName = info["CFBundleExecutable"] as? String, !executableName.isEmpty,
               executableName != ".", executableName != "..", executableName == (executableName as NSString).lastPathComponent else { return nil }
         let executableURL = applicationURL.appendingPathComponent("Contents/MacOS", isDirectory: true).appendingPathComponent(executableName)
         guard executableURL.resolvingSymlinksInPath().path.hasPrefix(applicationURL.path + "/"),
+              (try? executableURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
               FileManager.default.isExecutableFile(atPath: executableURL.path) else { return nil }
         let architectures = (CFBundleCopyExecutableArchitecturesForURL(executableURL as CFURL) as? [NSNumber])?.map(\.intValue) ?? []
         let architectureNames = [architectures.contains(appleSiliconArchitecture) ? "Apple Silicon" : nil, architectures.contains(intelArchitecture) ? "Intel" : nil].compactMap { $0 }
-        let preferredArchitecture = host.supportsARM64 && architectures.contains(appleSiliconArchitecture) ? "arm64" : "x86_64"
-        let perArchitectureMinimum = info["LSMinimumSystemVersionByArchitecture"] as? [String: String]
-        var minimumSystemVersion = perArchitectureMinimum?[preferredArchitecture] ?? info["LSMinimumSystemVersion"] as? String
+        let requiresNative = info["LSRequiresNativeExecution"] as? Bool ?? false
+        var minimumSystemVersion = info["LSMinimumSystemVersion"] as? String
         var binaryIssue: String?
-        if architectures.contains(host.supportsARM64 && architectures.contains(appleSiliconArchitecture) ? appleSiliconArchitecture : intelArchitecture) {
-            do { minimumSystemVersion = try effectiveMinimumSystemVersion(executableURL: executableURL, architecture: preferredArchitecture == "arm64" ? appleSiliconArchitecture : intelArchitecture, plistMinimum: minimumSystemVersion) }
+        if let selected = host.selectedArchitecture(in: architectures, requiresNativeExecution: requiresNative) {
+            let perArchitecture = info["LSMinimumSystemVersionByArchitecture"] as? [String: String]
+            let plistMinimum = perArchitecture?[selected.name] ?? minimumSystemVersion
+            do { minimumSystemVersion = try effectiveMinimumSystemVersion(executableURL: executableURL, architecture: selected.cpu, plistMinimum: plistMinimum) }
             catch { binaryIssue = ExecutableCompatibilityError.invalid.localizedDescription }
         }
         let incompatibilityReason = binaryIssue ?? chatGPTCompatibilityIssue(
             architectures: architectures,
             minimumSystemVersion: minimumSystemVersion,
-            requiresNativeExecution: info["LSRequiresNativeExecution"] as? Bool ?? false,
+            requiresNativeExecution: requiresNative,
             host: host
         )
         return ChatGPTInstallation(

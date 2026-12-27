@@ -2,6 +2,7 @@
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
+source "$script_dir/toolchain.sh"
 repo_dir="$(cd "$script_dir/.." && pwd)"
 if (( $# > 1 )) || [[ $# == 1 && "$1" != --public ]]; then
     print -u2 "Usage: $0 [--public]"

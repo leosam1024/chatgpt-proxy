@@ -53,7 +53,7 @@ func runProxyBypassTests() throws {
         }
         checks += 1
     }
-    for input in ["", "*.cn", "http://", "https://user:pass@example.cn", "example.org:0", "example.org:65536", "ftp://example.org", "a b"] {
+    for input in ["", "*.cn", "http://", "https://user:pass@example.cn", "example.org:0", "example.org:65536", "example.org:18446744073709551615", "ftp://example.org", "a b"] {
         guard previewProxyBypass(input, entries: ["*"]) == nil else {
             throw NSError(domain: "ProxyBypassTests", code: 3, userInfo: [NSLocalizedDescriptionKey: "Accepted invalid preview: \(input)"])
         }

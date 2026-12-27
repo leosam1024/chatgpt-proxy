@@ -28,24 +28,6 @@ struct ProxySettings: Codable, Equatable {
     var notifyProxyChanges: Bool? = nil
     var relaunchAfterGuardExit: Bool? = nil
 
-    var resolved: ProxySettings {
-        var value = self
-        value.launchGuard = launchGuard ?? LaunchGuardSettings()
-        value.autoSyncCodexEnvironment = autoSyncCodexEnvironment ?? false
-        value.keepAwakeDuringTasks = keepAwakeDuringTasks ?? false
-        value.keepAwakeOnPower = keepAwakeOnPower ?? false
-        value.keepAwakeOnLidOpen = keepAwakeOnLidOpen ?? false
-        value.pauseManualWakeOnLidClose = pauseManualWakeOnLidClose ?? false
-        value.notifyWhenTasksFinish = notifyWhenTasksFinish ?? false
-        value.startHidden = startHidden ?? false
-        value.closeToMenuBar = closeToMenuBar ?? true
-        value.trayStyle = trayStyle ?? .menu
-        value.serviceCheckMinutes = serviceCheckMinutes ?? .fiveMinutes
-        value.relaunchAfterGuardExit = relaunchAfterGuardExit ?? false
-        value.notifyProxyChanges = notifyProxyChanges ?? false
-        return value
-    }
-
     func shouldAutoSyncEnvironment(comparedTo previous: ProxySettings) -> Bool {
         autoSyncCodexEnvironment == true && (previous.autoSyncCodexEnvironment != true ||
             proxyHost != previous.proxyHost || proxyPort != previous.proxyPort || bypassList != previous.bypassList)
@@ -71,8 +53,15 @@ enum ProxySettingsFileError: LocalizedError {
 let proxySettingsMaximumSize = 1024 * 1024
 private let obsoleteSettingsKeys = ["hasAddedPrivateNetworkBypassV1", "hasAddedDomesticModelBypassV1"]
 
+// String(data:encoding:) can discard the UTF-8 BOM. Reject bad bytes without losing a valid prefix.
+func configurationText(_ data: Data) -> String? {
+    let text = String(decoding: data, as: UTF8.self)
+    return text.utf8.elementsEqual(data) ? text : nil
+}
+
+// Validate the open descriptor so a file replacement cannot turn the read into a blocking pipe.
 func readProxySettingsData(_ url: URL) throws -> Data? {
-    let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
     if fd < 0 {
         if errno == ENOENT { return nil }
         throw ProxySettingsFileError.system(errno)
@@ -105,6 +94,9 @@ func settingsData(_ settings: ProxySettings, preserving existing: Data?) throws 
         _ = try JSONDecoder().decode(ProxySettings.self, from: existing)
         guard let old = try JSONSerialization.jsonObject(with: existing) as? [String: Any] else { throw ProxySettingsFileError.invalidFile }
         for (key, value) in old where object[key] == nil { object[key] = value }
+        if let oldGuard = old["launchGuard"] as? [String: Any], let newGuard = object["launchGuard"] as? [String: Any] {
+            object["launchGuard"] = oldGuard.merging(newGuard) { _, newValue in newValue }
+        }
     }
     for key in obsoleteSettingsKeys { object.removeValue(forKey: key) }
     var data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
@@ -118,13 +110,14 @@ func writePrivateConfigurationData(_ data: Data, to url: URL, previous: Data?) t
     let parent = url.deletingLastPathComponent()
     try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let temporary = parent.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-    let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
     guard fd >= 0 else { throw ProxySettingsFileError.system(errno) }
     defer { close(fd); unlink(temporary.path) }
     try data.withUnsafeBytes { bytes in
+        guard let base = bytes.baseAddress else { return }
         var offset = 0
         while offset < bytes.count {
-            let count = write(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+            let count = write(fd, base.advanced(by: offset), bytes.count - offset)
             if count < 0 { if errno == EINTR { continue }; throw ProxySettingsFileError.system(errno) }
             guard count > 0 else { throw ProxySettingsFileError.invalidFile }
             offset += count
@@ -132,14 +125,25 @@ func writePrivateConfigurationData(_ data: Data, to url: URL, previous: Data?) t
     }
     guard fsync(fd) == 0 else { throw ProxySettingsFileError.system(errno) }
     if previous == nil {
-        // link is an atomic create-if-absent, so another process's file is never replaced.
-        guard link(temporary.path, url.path) == 0 else {
+        guard renameatx_np(AT_FDCWD, temporary.path, AT_FDCWD, url.path, UInt32(RENAME_EXCL)) == 0 else {
             if errno == EEXIST { throw ProxySettingsFileError.changedExternally }
             throw ProxySettingsFileError.system(errno)
         }
     } else {
         guard try readProxySettingsData(url) == previous else { throw ProxySettingsFileError.changedExternally }
         guard rename(temporary.path, url.path) == 0 else { throw ProxySettingsFileError.system(errno) }
+    }
+}
+
+// A failed update must not consume the previous undo point.
+func replaceWithPrivateBackup(_ data: Data, at url: URL, previous: Data, backup: URL, previousBackup: Data?) throws {
+    guard url.resolvingSymlinksInPath() != backup.resolvingSymlinksInPath() else { throw ProxySettingsFileError.invalidFile }
+    try writePrivateConfigurationData(previous, to: backup, previous: previousBackup)
+    do {
+        try writePrivateConfigurationData(data, to: url, previous: previous)
+    } catch {
+        if let previousBackup { try writePrivateConfigurationData(previousBackup, to: backup, previous: previous) }
+        throw error
     }
 }
 
@@ -174,12 +178,7 @@ func loadOrCreateProxySettings(fileURL: URL, legacyDefaults: UserDefaults, fallb
     }
     settings.proxyHost = host ?? fallback.proxyHost
     settings.proxyPort = port ?? fallback.proxyPort
-    if let list = bypass {
-        var seen = Set<String>()
-        settings.bypassList = list.components(separatedBy: CharacterSet(charactersIn: ",;\n"))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && seen.insert($0).inserted }
-    }
+    if let list = bypass { settings.bypassList = normalizedEntries(from: list) }
     if locked != nil { settings.hasManuallySavedProxySettings = legacyDefaults.bool(forKey: "hasManuallySavedProxySettings") }
     do { try writePrivateConfigurationData(settingsData(settings, preserving: nil), to: fileURL, previous: nil) }
     catch ProxySettingsFileError.changedExternally {

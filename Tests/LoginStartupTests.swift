@@ -26,5 +26,10 @@ func runLoginStartupTests() throws {
     try item.setEnabled(false)
     let disabled = try item.isEnabled()
     try require(!disabled, "Disabling removes the registration")
+    try FileManager.default.createDirectory(at: item.fileURL, withIntermediateDirectories: false)
+    let sentinel = item.fileURL.appendingPathComponent("unrelated")
+    try Data().write(to: sentinel)
+    do { try item.setEnabled(false) } catch { }
+    try require(FileManager.default.fileExists(atPath: sentinel.path), "Disabling a login item must never remove a directory")
     print("Login startup tests passed; no real login item was registered")
 }

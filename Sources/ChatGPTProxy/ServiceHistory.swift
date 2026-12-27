@@ -53,21 +53,19 @@ struct ServiceHistory {
 
 struct ConnectionDiagnostics: View {
     @ObservedObject var model: ProxyModel
-    @State private var consistency = false
     @State private var exitIP = false
     @State private var history = false
 
     var body: some View {
         HStack {
-            Button { consistency = true } label: { Label("配置检查", systemImage: "checklist") }
-                .popover(isPresented: $consistency) { ProxyConsistencyView(model: model).background(Color(nsColor: .windowBackgroundColor)) }
             Button { exitIP = true } label: { Label("出口 IP", systemImage: "globe") }
                 .disabled(model.currentProxyIdentity.host == nil || model.currentProxyIdentity.port == nil)
                 .popover(isPresented: $exitIP) {
                     ExitIPView(model: model).background(Color(nsColor: .windowBackgroundColor))
                 }
                 .onChange(of: model.currentProxyIdentity) { _ in exitIP = false }
-            Button { history = true } label: { Label("近 1 小时", systemImage: "chart.bar") }
+            Button { history = true } label: { Label("网络质量", systemImage: "chart.bar") }
+                .help("近 1 小时的延迟、可达率和连续失败次数")
                 .popover(isPresented: $history) { ServiceHistoryView(model: model).background(Color(nsColor: .windowBackgroundColor)) }
         }
     }
@@ -82,7 +80,7 @@ struct ServiceHistoryView: View {
                 HStack {
                     Text("网络质量 · 近 1 小时").font(.headline)
                     Spacer()
-                    Text(model.serviceCheckInterval.title).foregroundStyle(Color.supportingText)
+                    Text(model.preferences.serviceCheckMinutes.title).foregroundStyle(Color.supportingText)
                 }
                 HStack(spacing: 12) {
                     Text("服务 / 线路")
@@ -124,7 +122,7 @@ struct ServiceHistoryView: View {
                 }.font(.callout).monospacedDigit()
                 Text("统计本次运行近 1 小时的记录，平均延迟只计可达请求。最右侧是最新一次。")
                     .font(.callout).foregroundStyle(Color.supportingText)
-                if model.notifyProxyChanges && model.serviceCheckInterval != .manual {
+                if model.preferences.notifyProxyChanges && model.preferences.serviceCheckMinutes != .manual {
                     Text("收起到菜单栏后仅检测官网，各服务的检测次数可能不同。")
                         .font(.callout).foregroundStyle(Color.supportingText)
                 }

@@ -1,10 +1,15 @@
 import AppKit
 import Combine
 
+struct LaunchRequest {
+    let configuration: ProxyConfiguration
+    let networkRevision: UUID
+}
+
 enum PendingAlert {
-    case restartChatGPT([NSRunningApplication])
-    case proxyUnavailable(host: String, port: Int)
-    case forceTerminateChatGPT([NSRunningApplication])
+    case restartChatGPT([NSRunningApplication], LaunchRequest)
+    case proxyUnavailable(LaunchRequest)
+    case forceTerminateChatGPT([NSRunningApplication], LaunchRequest)
     case importConfiguration
     case restoreBackup
     case reloadConfiguration
@@ -13,26 +18,31 @@ enum PendingAlert {
 
 @MainActor
 final class ProxyModel: ObservableObject {
-    @Published var selectedPage = SettingsPage.connection
+    let settingsFileURL: URL
+
+    init(settingsFileURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/chatgpt-proxy.json")) {
+        self.settingsFileURL = settingsFileURL
+    }
+
+    @Published var selectedPage = SettingsPage.monitor
+    @Published var inspectedService: ServiceKind?
+    @Published var bypassPreviewAddress = ""
     @Published var showsSidebar = true
     let configurationWatcher = ConfigurationWatcher()
     lazy var loginStartup = LoginStartup()
-    @Published var relaunchAfterGuardExit = false
-    @Published var guardSettings = LaunchGuardSettings()
+    @Published var preferences = ProxyPreferences.initial {
+        didSet { preferencesDidChange(from: oldValue) }
+    }
     @Published var isCheckingGuardController = false
     var pendingVergeConfiguration: ClashVergeConfiguration?
     @Published var vergeConfigurationStatus = ""
-    @Published var proxyHost = defaultProxyHost
-    @Published var proxyPort = defaultProxyPort
-    @Published var bypassEntries = defaultBypassEntries
-    @Published var hasManuallySavedProxySettings = false
     @Published var settingsLoaded = false
     var savedSettings: ProxySettings?
     @Published var settingsStorageError: String?
 
     @Published var newBypassEntry = ""
     @Published var bypassSearch = ""
-    @Published var statusMessage = "设置自动保存，重启 ChatGPT 后应用代理。"
+    @Published var statusMessage = ""
     @Published var statusIsError = false
 
     @Published var provider: ProviderEndpoint?
@@ -42,48 +52,60 @@ final class ProxyModel: ObservableObject {
     @Published var serviceResults: [ServiceKind: HTTPProbeResult] = [:]
     var serviceProbeLog = ServiceProbeLog()
     @Published var portResults: [Int: HTTPProbeResult] = [:]
-    @Published var installation: ChatGPTInstallation?
+    @Published var installation: ChatGPTInstallation? {
+        didSet {
+            if oldValue?.applicationURL != installation?.applicationURL || oldValue?.bundleIdentifier != installation?.bundleIdentifier {
+                refreshClients()
+            }
+        }
+    }
+    private var clientPIDs: [pid_t] = []
+    @Published private(set) var clientArguments: [[String]?] = []
+    var clientIsRunning: Bool { !clientArguments.isEmpty }
+
+    func refreshClients() {
+        let pids = runningChatGPTApplications().map(\.processIdentifier).sorted()
+        guard pids != clientPIDs else { return }
+        clientPIDs = pids
+        clientArguments = pids.map { processArguments($0).flatMap(proxyLaunchFlags) }
+    }
+
     var networkTask: Task<Void, Never>?
     var networkOperationID = UUID()
     var connectivityCache = ConnectivityCache()
+    let networkChangeMonitor = NetworkChangeMonitor()
+    var networkRevision = UUID()
+    var networkRecoveryTask: Task<Void, Never>?
+    var isNetworkSettling = false
+    var isNetworkSuspended = false
     var observedProxyIdentity: ProxyProbeIdentity?
-    var windowVisible = false
+    @Published var windowVisible = false
     var needsInitialPortProbe = false
     var serviceCheckTimer: Timer?
-    @Published var serviceCheckInterval: ServiceCheckInterval = .fiveMinutes {
-        didSet {
-            if serviceCheckInterval == .manual && isAutomaticServiceCheck { cancelNetworkOperation() }
-        }
-    }
     var automaticServiceSchedule = ConnectivityCheckSchedule()
     var backgroundWebsiteSchedule = ConnectivityCheckSchedule()
     @Published var exitIPReport: ExitIPReport?
     @Published var isCheckingExitIP = false
     @Published var lastFullServiceCheck: Date?
-    @Published var isCheckingNetwork = false
-    var isAutomaticServiceCheck = false
-    @Published var isProbingPorts = false
-    @Published var pendingAlert: PendingAlert?
-    @Published var pendingReset: ProxyReset?
-    @Published var isLaunching = false
-    @Published var isUpdatingCodexEnvironment = false
-    @Published var autoSyncCodexEnvironment = false
-    @Published var keepAwakeDuringTasks = false
-    @Published var keepAwakeOnPower = false
-    @Published var keepAwakeOnLidOpen = false
-    @Published var pauseManualWakeOnLidClose = false
-    @Published var notifyWhenTasksFinish = false
-    @Published var startHidden = false
-    @Published var closeToMenuBar = true
-    @Published var trayStyle: TrayStyle = .panel
-    @Published var notifyProxyChanges = false {
+    enum NetworkOperation { case idle, scheduled, manual, initialPorts, ports }
+    @Published var networkOperation: NetworkOperation = .idle {
         didSet {
-            if oldValue && !notifyProxyChanges {
-                proxyHealth = ProxyHealth()
-                ProxyAppDelegate.shared?.guardNotifications.clearProxyStatus()
-            }
+            // Initial selection may finish normally or be cancelled by hiding the window.
+            if oldValue == .initialPorts && networkOperation != .initialPorts { scheduleCodexEnvironmentSync() }
         }
     }
+    var isCheckingNetwork: Bool { networkOperation != .idle }
+    var isAutomaticServiceCheck: Bool { networkOperation == .scheduled }
+    var isProbingPorts: Bool { networkOperation == .ports || networkOperation == .initialPorts }
+    @Published var pendingAlert: PendingAlert? { didSet { scheduleNextServiceCheck() } }
+    @Published var pendingReset: ProxyReset? { didSet { scheduleNextServiceCheck() } }
+    @Published var isLaunching = false {
+        didSet {
+            if !isLaunching && pendingProviderRefresh { refreshProviderAfterExternalChange() }
+            scheduleNextServiceCheck()
+        }
+    }
+    @Published var isUpdatingCodexEnvironment = false { didSet { scheduleNextServiceCheck() } }
     @Published var proxyHealth = ProxyHealth()
     @Published var checkingServices: Set<ServiceKind> = []
     @Published var externalConfigurationStatus = ""
@@ -96,7 +118,7 @@ final class ProxyModel: ObservableObject {
     @Published var isWaitingForEnvironmentSync = false
     @Published var environmentSyncStatus = ""
     @Published var environmentSyncFailed = false
-    @Published var showsInstaller = false
+    @Published var showsInstaller = false { didSet { scheduleNextServiceCheck() } }
 
     var hasPendingDialog: Bool { pendingAlert != nil || pendingReset != nil || showsInstaller }
 
@@ -129,11 +151,11 @@ final class ProxyModel: ObservableObject {
         } ?? "配置无效"
         var lines = ["ChatGPT Proxy \(appVersion)", "macOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
                      "芯片：\(ApplicationHost.current.supportsARM64 ? "Apple Silicon" : "Intel")", installationSummary,
-                     "代理：\(endpoint)", "端口锁定：\(hasManuallySavedProxySettings ? "是" : "否")",
-                     "服务检测：\(serviceCheckInterval.title)",
+                     "代理：\(endpoint)", "端口锁定：\(preferences.hasManuallySavedProxySettings ? "是" : "否")",
+                     "服务检测：\(preferences.serviceCheckMinutes.title)",
                      "任务：\(TaskActivityMonitor.shared.snapshot.summary)", "保活：\(TaskWakeController.shared.status)", "守护：\(LaunchGuard.shared.status)"]
-        if keepAwakeOnPower { lines.append("接电保活：" + PowerWake.shared.status) }
-        if keepAwakeOnLidOpen { lines.append("开盖保活：" + LidWake.shared.status) }
+        if preferences.keepAwakeOnPower { lines.append("接电保活：" + PowerWake.shared.status) }
+        if preferences.keepAwakeOnLidOpen { lines.append("开盖保活：" + LidWake.shared.status) }
         if let session = GlobalWake.shared.session { lines.append("手动保活：" + session.menuTitle(closed: LidWake.shared.closed)) }
         if let result = LaunchGuard.shared.controllerSummary { lines.append("上次 TUN 检查：" + result) }
         if let configuration = installerProxyConfiguration, let checkedAt = connectivityCache.checkedAt(host: configuration.host, port: configuration.port) {
@@ -156,41 +178,19 @@ final class ProxyModel: ObservableObject {
         showStatus("诊断信息已复制（不含配置原文或登录凭据）。")
     }
 
-    private func launcherLogURL() -> URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/ChatGPT Proxy", isDirectory: true)
-            .appendingPathComponent("launcher.log", isDirectory: false)
-    }
+    private let launcherLog = LauncherLog(fileURL: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/ChatGPT Proxy/launcher.log"))
 
     func openLog() {
-        appendLauncherLog("打开启动器日志")
-        if !NSWorkspace.shared.open(launcherLogURL()) { showError("无法打开启动日志，请确认日志文件可读。") }
+        Task {
+            do {
+                try await launcherLog.append("打开启动器日志")
+                if !NSWorkspace.shared.open(launcherLog.fileURL) { showError("无法打开启动日志，请确认日志文件可读。") }
+            } catch { showError("无法写入启动日志，请检查日志目录和权限。") }
+        }
     }
 
     func appendLauncherLog(_ message: String) {
-        let formatter = ISO8601DateFormatter()
-        let line = "[\(formatter.string(from: Date()))] \(message)\n"
-        let fileManager = FileManager.default
-        let logURL = launcherLogURL()
-        let directoryURL = logURL.deletingLastPathComponent()
-        do {
-            try fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let fileSize = (try? fileManager.attributesOfItem(atPath: logURL.path)[.size] as? NSNumber)?.intValue ?? 0
-            if fileSize > 1_048_576 {
-                let previousURL = directoryURL.appendingPathComponent("launcher.previous.log")
-                try? fileManager.removeItem(at: previousURL)
-                try fileManager.moveItem(at: logURL, to: previousURL)
-            }
-            if !fileManager.fileExists(atPath: logURL.path) {
-                guard fileManager.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { return }
-            }
-            let handle = try FileHandle(forWritingTo: logURL)
-            defer { try? handle.close() }
-            _ = try handle.seekToEnd()
-            try handle.write(contentsOf: Data(line.utf8))
-        } catch {
-            return
-        }
+        Task { [launcherLog] in try? await launcherLog.append(message) }
     }
 
     func showStatus(_ message: String) {

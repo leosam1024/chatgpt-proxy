@@ -9,7 +9,7 @@ func runGlobalWakeTests() async throws {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = TimeZone(secondsFromGMT: 0)!
     let late = Date(timeIntervalSince1970: 86399.7)
-    let midnight = WakeDuration.midnight(after: late, calendar: calendar)
+    guard let midnight = WakeDuration.midnight(after: late, calendar: calendar) else { throw NSError(domain: "GlobalWakeTests", code: 2) }
     try require(WakeDuration.seconds(until: midnight, now: late) == 1, "Never turn the last fraction of a day into indefinite wake")
     try require(WakeDuration.seconds(until: midnight, now: late.addingTimeInterval(-3599)) == 3600, "End at local midnight")
     try require(WakeDuration.seconds(until: midnight, now: midnight) == nil && WakeDuration.seconds(until: late, now: midnight) == nil, "Expired deadlines must not start indefinite wake")
@@ -21,10 +21,16 @@ func runGlobalWakeTests() async throws {
     defer { wake?.stop() }
     wake?.start(seconds: 10)
     guard let first = wake?.session else { throw CocoaError(.executableNotLoadable) }
+    wake?.start(seconds: .max)
+    try require(wake?.error != nil && wake?.session == first && first.matches, "An invalid deadline must not interrupt a running timer")
     let power = PowerWake()
     defer { power.configure(enabled: false) }
     power.update(onAC: true)
     try require(power.isHolding && first.matches, "AC and manual wake can run together")
+    power.update(onAC: nil)
+    try require(!power.isHolding && first.matches && power.status.contains("无法确认"), "Unavailable power data pauses only the AC assertion")
+    power.update(onAC: true)
+    try require(power.isHolding, "AC wake resumes on the next confirmed power change")
     power.update(onAC: false)
     try require(!power.isHolding && first.matches, "Unplugging only stops AC wake")
     let combined = WakeSources(session: first, closed: false, lidOpen: true, power: true, task: true)

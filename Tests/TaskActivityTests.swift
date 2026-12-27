@@ -39,6 +39,8 @@ func runTaskActivityTests() throws {
     }
     let wholeSeconds = line("task_started", at: "2026-11-07T10:00:10Z") + line("task_complete", at: "2026-11-07T10:00:11Z")
     try require(try restore(wholeSeconds).state == .finished, "Whole-second timestamps must not leave a completed task uncertain")
+    let withOffset = line("task_started", at: "2026-11-07T18:00:10.123456+08:00") + line("task_complete", at: "2026-11-07T10:00:11.123456789Z")
+    try require(try restore(withOffset).state == .finished, "CLI timestamps can include offsets and fractional seconds")
     let filler = "{\"type\":\"response_item\",\"payload\":\"" + String(repeating: "x", count: 180000) + "\"}\n"
     let large = line("task_started") + String(repeating: filler, count: 8)
     let restored = try restore(large)
@@ -68,6 +70,18 @@ func runTaskActivityTests() throws {
     defer { try? chunkHandle.close() }
     let chunkResult = try advanceTaskLifecycle(handle: chunkHandle, from: incomplete.offset, to: UInt64(chunked.utf8.count), state: incomplete.state, notBefore: start)
     try require(chunkResult.state == .finished && chunkResult.offset == UInt64(chunked.utf8.count), "A completed long record cannot hide the next lifecycle event")
+
+    let huge = String(repeating: "a", count: 1_048_576) + "\\\"text\\\\"
+    let noisy = "{\"type\":\"response_item\",\"payload\":{\"output\":\"\(huge)\"}}\n"
+    try require(try restore(line("task_started") + noisy).state == .running("turn-a"), "Large tool output must not obscure the task start")
+    let final = "{\"timestamp\":\"2026-11-07T10:00:13Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"\(huge)\",\"turn_id\":\"turn-a\"}}\n"
+    let giant = line("task_started") + final
+    let previous = try restore(giant)
+    try require(previous.state == .finished, "A large final message still carries its task completion")
+    let giantHandle = try FileHandle(forReadingFrom: file)
+    defer { try? giantHandle.close() }
+    let giantResult = try advanceTaskLifecycle(handle: giantHandle, from: 0, to: previous.offset, state: .unknown, notBefore: start)
+    try require(giantResult.state == .finished && giantResult.offset == previous.offset, "Live and restored lifecycle agree across long escaped strings")
 
     let increment = line("task_complete") + line("task_started", id: "turn-b")
     let combined = large + increment
@@ -135,6 +149,21 @@ func runTaskActivityTests() throws {
     try Data(line("task_started").utf8).write(to: closedLog)
     _ = try uncertainReader.sampleFiles(listing: openListing, starts: [20: start])
     try require(try uncertainReader.sampleFiles(listing: "", starts: [20: start]).state == .unknown, "Closing a log without a matching completion must preserve uncertainty")
+    let rewriteReader = TaskActivityReader()
+    _ = try rewriteReader.sampleFiles(listing: openListing, starts: [20: start])
+    let rewrite = try FileHandle(forWritingTo: closedLog)
+    try rewrite.truncate(atOffset: 0)
+    try rewrite.write(contentsOf: Data(line("task_started", id: "different-longer-turn").utf8))
+    try rewrite.close()
+    let replaced = try rewriteReader.sampleFiles(listing: openListing, starts: [20: start])
+    try require(replaced.runningTurns == ["different-longer-turn"], "A truncate and regrow between observations must not continue from inside the replacement event")
+    let beforeRename = try CodexLogStamp(path: closedLog.path)
+    try Data(line("task_started").utf8).write(to: closedLog, options: .atomic)
+    do {
+        let handle = try beforeRename.openLog(closedLog.path)
+        try handle.close()
+        try require(false, "An old stamp must not be used to parse a file replaced before open")
+    } catch is CocoaError { }
     let cliProcesses = "10 1 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT\n20 10 \(executable)\n30 20 /some/helper\n31 30 \(executable)\n40 400 /usr/local/vendor/bin/codex\n41 1 /custom/.codex/packages/app-server-daemon/releases/0.166/bin/codex\n42 400 /usr/local/bin/node\n43 400 /some/codex-helper\n44 1 \(executable)\n45 30 /external/bin/codex\n"
     try require(taskActivityProcesses(processList: cliProcesses, parents: [:]).cli == [40, 41, 45], "Independent CLI, including one launched by desktop tools, and reparented managed daemon are included; bundled app-servers and wrappers are excluded")
     let cliLog = sessions.appendingPathComponent("rollout-cli.jsonl")
@@ -167,5 +196,42 @@ func runTaskActivityTests() throws {
     try require(cliExited.activeCount == 0 && cliExited.liveServers.count == 1, "Exited CLI owners must not leave stale running tasks")
     let reused = try cliReader.sampleFiles(listing: cliListing, starts: [40: newerStart], cliPIDs: [40])
     try require(reused.activeCount == 0, "Reused CLI PID or resumed old log cannot inherit an earlier unfinished task")
+    let idleCadence = MonitorCadence(lightweight: true, active: false, hasLogs: false, displaysSpeed: true)
+    let hiddenCadence = MonitorCadence(lightweight: true, active: true, hasLogs: true, displaysSpeed: false)
+    let liveCadence = MonitorCadence(lightweight: true, active: true, hasLogs: true, displaysSpeed: true)
+    try require(idleCadence.processInterval == 90 && idleCadence.logInterval == nil && !idleCadence.ticksSpeed,
+                "Idle monitoring without files only needs the low-frequency process timer")
+    try require(hiddenCadence.logInterval == 2 && hiddenCadence.processInterval == 30 && !hiddenCadence.ticksSpeed && liveCadence.ticksSpeed,
+                "Hiding throughput stops only the speed clock, not task detection")
+    let normal = MonitorCadence(lightweight: false, active: false, hasLogs: true, displaysSpeed: false)
+    try require(normal.logInterval == 2 && normal.processInterval == 30, "Disabling light monitoring restores normal cadence")
+
+    var attention = TaskAttentionNotice()
+    var task = CodexTaskMetric(id: "private-session", path: "private-path", parentID: nil, isCLI: true, model: nil, provider: nil,
+                               phase: .tool, outputTokensPerSecond: nil, speedEstimated: false, lastEventAt: nil, warning: nil,
+                               turnID: "cli-turn-b", attention: .approval)
+    var running = TaskActivitySnapshot(kind: .active, summary: "", detail: "", observedAt: nil, wakeState: .active, runningTurns: ["other"])
+    func notice(_ prompts: Bool = true, _ failures: Bool = true) -> String? {
+        attention.receive(tasks: [task], activity: running, prompts: prompts, failures: failures)
+    }
+    try require(notice() == nil, "Historical events cannot trigger notifications")
+    running.runningTurns = mixed.runningTurns
+    try require(notice(false, false) == nil, "No alerts when disabled")
+    try require(notice() == "1 项任务：等待审批" && notice() == nil, "Alert once without including session, log path or prompt text")
+    running.wakeState = .unknown
+    try require(notice() == nil, "Temporary uncertainty is not a new alert")
+    running.wakeState = .active
+    try require(notice() == nil, "The same prompt after temporary uncertainty must stay quiet")
+    task.attention = nil
+    task.consecutiveToolFailures = 2
+    try require(notice() == nil, "Under threshold")
+    task.consecutiveToolFailures = 3
+    try require(notice(true, false) == nil && notice() != nil, "Failure alerts are independent of approval alerts")
+    task.consecutiveToolFailures = 4
+    try require(notice() == nil, "A single failure streak notifies only once")
+    task.consecutiveToolFailures = 0
+    _ = notice()
+    task.consecutiveToolFailures = 3
+    try require(notice() != nil, "Recovery rearms the alert")
     print("Task activity tests passed")
 }

@@ -1,22 +1,22 @@
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable {
-    case connection = "代理与连通性"
-    case bypass = "跳过代理"
+    case monitor = "运行监控"
+    case proxy = "代理配置"
     case protection = "守护与保活"
-    case tools = "工具"
+    case settings = "设置"
 
     var icon: String {
         switch self {
-        case .connection: return "network"
-        case .bypass: return "arrow.triangle.branch"
+        case .monitor: return "chart.bar.xaxis"
+        case .proxy: return "network"
         case .protection: return "shield.lefthalf.filled"
-        case .tools: return "wrench.and.screwdriver"
+        case .settings: return "gearshape"
         }
     }
 }
 
-private struct NavigationRowStyle: ButtonStyle {
+struct NavigationRowStyle: ButtonStyle {
     var selected = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
@@ -55,7 +55,7 @@ struct SectionHeading: View {
 }
 
 extension Color {
-    static let supportingText = Color.primary.opacity(0.76)
+    static let supportingText = Color.primary.opacity(0.80)
 }
 
 struct InlineWarning: View {
@@ -114,7 +114,10 @@ struct ContentView: View {
 
     @ObservedObject var loginStartup: LoginStartup
     @ObservedObject var notifications: GuardSystemNotifications
-    @State private var running = false
+    @AppStorage("codexMenuMetric") var menuMetric = "icon"
+    @AppStorage("codexAttentionAlerts") var attentionAlerts = false
+    @AppStorage("codexToolFailureAlerts") var toolFailureAlerts = false
+    private var running: Bool { model.clientIsRunning }
     @Environment(\.colorScheme) private var appearance
 
     var body: some View {
@@ -153,44 +156,15 @@ struct ContentView: View {
                 .help(model.showsSidebar ? "隐藏侧栏（⌃⌘S）" : "显示侧栏（⌃⌘S）")
             }
         }
-        .onReceive(NSWorkspace.shared.publisher(for: \.runningApplications)) { _ in
-            running = !model.runningChatGPTApplications().isEmpty
-        }
-        .onChange(of: model.installation?.applicationURL) { _ in
-            running = !model.runningChatGPTApplications().isEmpty
-            ProxyAppDelegate.shared?.updateLaunchActions(running: running)
-        }
-        .onChange(of: running) { ProxyAppDelegate.shared?.updateLaunchActions(running: $0) }
-        .onReceive(NotificationCenter.default.publisher(for: .proxyApplyChatGPT)) { _ in launch() }
-        .onReceive(NotificationCenter.default.publisher(for: .proxyOpenChatGPT)) { _ in openExistingWindow() }
-        .onReceive(model.configurationWatcher.$revision.dropFirst()) { _ in
-            model.refreshConfigurationBackup()
-            model.reloadSettingsFromDisk()
-            model.refreshProviderAfterExternalChange()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .proxyToggleGuard)) { _ in
-            guard model.settingsLoaded, model.settingsStorageError == nil else { return }
-            model.guardSettings.enabled.toggle()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .proxyToggleTaskWake)) { _ in
-            guard model.settingsLoaded, model.settingsStorageError == nil else { return }
-            model.keepAwakeDuringTasks.toggle()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .proxyWindowHidden)) { _ in
-            model.hideWindow()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .proxyWindowShown)) { _ in
-            model.showWindow()
-        }
         .alert(alertTitle, isPresented: alertIsPresented) {
             switch model.pendingAlert {
-            case let .restartChatGPT(applications):
-                Button("仅打开现有窗口", action: openExistingWindow)
+            case let .restartChatGPT(applications, request):
+                Button("仅打开现有窗口", action: model.openExistingWindow)
                 Button("应用并重启", role: .destructive) {
-                    Task { await model.restartAndLaunch(applications) }
+                    Task { await model.restartAndLaunch(applications, request: request) }
                 }
                 Button("取消", role: .cancel) { }
-            case .proxyUnavailable:
+            case let .proxyUnavailable(request):
                 Button("取消", role: .cancel) { }
                 Button("重新检测官网") {
                     model.pendingAlert = nil
@@ -200,7 +174,7 @@ struct ContentView: View {
                 Button("忽略检测并启动", role: .destructive) {
                     model.pendingAlert = nil
                     // Present a possible restart alert after SwiftUI dismisses this alert.
-                    Task { @MainActor in await model.continueLaunchAfterProxyCheck() }
+                    Task { @MainActor in await model.continueLaunchAfterProxyCheck(request) }
                 }
             case .importConfiguration:
                 Button("取消", role: .cancel) { model.pendingConfigurationImport = nil }
@@ -214,10 +188,10 @@ struct ContentView: View {
             case .enableVergeController:
                 Button("取消", role: .cancel) { model.pendingVergeConfiguration = nil }
                 Button("备份并启用本机控制接口") { model.enableVergeController() }
-            case let .forceTerminateChatGPT(applications):
+            case let .forceTerminateChatGPT(applications, request):
                 Button("取消", role: .cancel) { }
                 Button("强制退出并重启", role: .destructive) {
-                    Task { await model.restartAndLaunch(applications, force: true) }
+                    Task { await model.restartAndLaunch(applications, request: request, force: true) }
                 }
             case nil:
                 Button("好", role: .cancel) { }
@@ -234,31 +208,10 @@ struct ContentView: View {
                 model.installation = discoverChatGPTInstallation()
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            model.installation = discoverChatGPTInstallation()
-            loginStartup.refresh()
-            model.checkServicesAutomaticallyIfDue()
-        }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
-            model.cancelNetworkOperation()
-            model.connectivityCache.invalidate()
-            model.automaticServiceSchedule.requestNow()
-            model.checkServicesAutomaticallyIfDue()
-        }
         .onChange(of: model.selectedPage) { page in
-            if page == .tools { model.refreshConfigurationBackup() }
+            if page != .monitor && model.inspectedService != nil { model.inspectedService = nil }
+            if page == .settings { model.refreshConfigurationBackup() }
         }
-        .onChange(of: model.proxyHost) { _ in model.synchronizeProxyIdentity() }
-        .onChange(of: model.proxyPort) { _ in model.synchronizeProxyIdentity() }
-        .onChange(of: model.currentSettings) { _ in model.persistCurrentSettings() }
-        .onChange(of: model.defersServiceChecks) { _ in model.scheduleNextServiceCheck() }
-        .onChange(of: model.isCheckingNetwork) { checking in
-            if !checking, model.pendingProviderRefresh { model.refreshProviderAfterExternalChange() }
-        }
-        .onChange(of: model.isLaunching) { launching in
-            if !launching, model.pendingProviderRefresh { model.refreshProviderAfterExternalChange() }
-        }
-        .onDisappear { model.hideWindow() }
     }
 
     var wakeSources: WakeSources {
@@ -281,9 +234,7 @@ struct ContentView: View {
                 .help("\(page.rawValue)  ⌘\(index + 1)")
             }
             Divider().padding(.horizontal, 10).padding(.vertical, 12)
-            SidebarStatus(model: model, running: running, sources: wakeSources, guardDetail: launchMonitor.status) {
-                model.selectedPage = .protection
-            }
+            SidebarStatus(model: model, running: running, sources: wakeSources, guardDetail: launchMonitor.status)
             Spacer(minLength: 10)
             Divider().padding(.horizontal, 10).padding(.vertical, 7)
             Link(destination: URL(string: chatGPTWebsiteURL)!) {
@@ -315,27 +266,19 @@ struct ContentView: View {
 
     @ViewBuilder
     private var pageContent: some View {
-        if model.selectedPage == .bypass {
-            BypassRules(model: model)
-        } else {
+        switch model.selectedPage {
+        case .proxy:
+            proxyPage
+        case .monitor:
+            ScrollView {
+                CodexMonitorPage(model: model, notifications: notifications)
+            }
+        case .protection, .settings:
             VStack(spacing: 12) {
-                if model.selectedPage == .connection {
-                    connectionSummary
-                } else if model.selectedPage == .protection {
-                    protectionSummary
-                }
-                GeometryReader { area in
-                    ScrollView {
-                        Group {
-                            switch model.selectedPage {
-                            case .connection: connectionPage(size: area.size)
-                            case .protection: protectionPage
-                            case .tools: toolsPage
-                            case .bypass: EmptyView()
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .topLeading)
-                    }
+                if model.selectedPage == .protection { protectionSummary }
+                ScrollView {
+                    if model.selectedPage == .protection { protectionPage }
+                    else { settingsPage }
                 }.id(model.selectedPage)
             }
         }
@@ -344,11 +287,11 @@ struct ContentView: View {
     private var clientActions: some View {
         HStack(spacing: 10) {
             if running && !model.isLaunching {
-                Button("显示窗口", action: openExistingWindow)
+                Button("显示 ChatGPT", action: model.openExistingWindow)
                     .help("只显示正在运行的 ChatGPT，不应用新配置")
                     .accessibilityLabel("显示 ChatGPT 窗口")
             }
-            Button(action: launch) {
+            Button(action: model.requestLaunch) {
                 Label(model.isLaunching ? (running ? "正在重启…" : "正在启动…") : running ? "应用并重启 ChatGPT…" : model.idleClientActionTitle,
                       systemImage: running ? "arrow.clockwise" : model.installation == nil ? "arrow.down.circle" : "play.fill")
                     .font(.body.weight(.semibold))
@@ -364,9 +307,9 @@ struct ContentView: View {
 
     private var actionBar: some View {
         HStack(spacing: 10) {
-            if model.isCheckingNetwork && !model.isAutomaticServiceCheck {
+            if model.isCheckingNetwork {
                 ProgressView().controlSize(.small)
-                Text(model.isProbingPorts ? "正在探测代理端口…" : "正在检测服务…").font(.callout)
+                Text(model.isProbingPorts ? "正在探测代理端口…" : model.isCheckingExitIP ? "正在检测服务和出口 IP…" : "正在检测服务…").font(.callout)
                 Button("取消检测") { model.cancelNetworkOperation(reportStatus: true) }.controlSize(.small)
             } else if !model.statusMessage.isEmpty {
                 Image(systemName: model.statusIsError ? "exclamationmark.triangle.fill" : "info.circle")
@@ -375,42 +318,29 @@ struct ContentView: View {
                     .help(model.statusMessage).layoutPriority(-1)
             }
             Spacer(minLength: 0)
-            if let proxy = model.installerProxyConfiguration {
-                let endpoint = proxyEndpoint(for: proxy)
-                Text(verbatim: endpoint)
-                    .font(.callout.monospacedDigit()).lineLimit(1).truncationMode(.middle)
-                    .foregroundStyle(Color.supportingText)
-                    .frame(maxWidth: 190).fixedSize()
-                    .padding(.trailing, 6)
-                    .help("当前配置的代理地址：" + endpoint)
-                    .accessibilityLabel("当前配置的代理地址：" + endpoint)
-            }
+            proxyIndicator
             clientActions
         }
         .padding(.horizontal, 16)
         .frame(height: 48)
     }
 
-    private func openExistingWindow() {
-        model.runningChatGPTApplications().first?.activate(options: [.activateIgnoringOtherApps])
-    }
-
-    private func launch() {
-        guard !model.isBusy, !model.isWaitingForEnvironmentSync, !model.hasPendingDialog else {
-            ProxyAppDelegate.shared?.showSettings()
-            return
-        }
-        if model.installation == nil {
-            ProxyAppDelegate.shared?.showSettings()
-            model.showsInstaller = true
-            return
-        }
-        model.startNetworkOperation {
-            await model.prepareToLaunch()
-            if !model.windowVisible && (model.pendingAlert != nil || model.statusIsError) {
-                ProxyAppDelegate.shared?.showSettings()
-            }
-        }
+    private var proxyIndicator: some View {
+        let endpoint = model.installerProxyConfiguration.map(proxyEndpoint(for:))
+        return Button { model.selectedPage = .proxy } label: {
+            HStack(spacing: 6) {
+                Text(verbatim: endpoint ?? "检查代理配置")
+                    .font(.callout.monospacedDigit()).lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: 176, alignment: .trailing).fixedSize()
+                if let endpoint, running && !model.isLaunching {
+                    let state = ProxyApplicationState(arguments: model.clientArguments, endpoint: endpoint, bypass: model.preferences.bypassEntries)
+                    Label(state.rawValue, systemImage: state.symbol)
+                        .foregroundStyle(state == .pending ? Color.orange : Color.supportingText)
+                        .font(.callout).fixedSize()
+                }
+            }.contentShape(Rectangle())
+        }.buttonStyle(.borderless)
+        .help("查看代理配置。应用状态仅对比当前 ChatGPT 的代理和跳过规则启动参数。")
     }
 
     private var alertIsPresented: Binding<Bool> {
@@ -446,13 +376,13 @@ struct ContentView: View {
 
     private var alertMessage: String {
         switch model.pendingAlert {
-        case let .restartChatGPT(applications):
+        case let .restartChatGPT(applications, request):
             let count = TaskActivityMonitor.shared.snapshot.desktopActiveCount
             let warning = count > 0 ? "检测到 \(count) 个桌面任务正在运行，重启可能中断任务。\n" : ""
-            let endpoint = model.installerProxyConfiguration.map(proxyEndpoint(for:)) ?? "代理配置无效"
-            return warning + restartScope(applications) + "代理：\(endpoint) · 跳过 \(model.bypassEntries.count) 条规则\n仅打开现有窗口不会应用新配置。"
-        case let .proxyUnavailable(host, port):
-            return "通过 \(host):\(port) 访问 ChatGPT 官网的检测未通过。请确认代理软件已启动且网络正常；可重测官网，或忽略检测继续启动。"
+            let endpoint = proxyEndpoint(for: request.configuration)
+            return warning + restartScope(applications) + "代理：\(endpoint) · 跳过 \(request.configuration.bypass.count) 条规则\n仅打开现有窗口不会应用新配置。"
+        case let .proxyUnavailable(request):
+            return "通过 \(proxyEndpoint(for: request.configuration)) 访问 ChatGPT 官网的检测未通过。请确认代理软件已启动且网络正常；可重测官网，或忽略检测继续启动。"
         case .importConfiguration:
             return model.configurationImportSummary + "\n将替换代理与跳过规则，保留本机 Secret 和各项自动行为开关。当前配置会先备份；已开启自动同步时也会更新 .env。"
         case .restoreBackup:
@@ -461,7 +391,7 @@ struct ContentView: View {
             return "放弃当前尚未保存的修改，载入磁盘配置。有效配置会立即应用到启动守护和保活设置；已开启自动同步时也会更新 .env。"
         case .enableVergeController:
             return "请先从 Clash Verge 菜单完全退出。确认后备份 config.yaml 和 verge.yaml，仅启用回环控制接口；缺少 Secret 或仍使用默认密码时生成 256 位随机 Secret，已有有效密码保持不变。\n不会开启 TUN、修改代理线路或自动重启。完成后请重新打开 Clash Verge，再点击“检查 TUN”。"
-        case let .forceTerminateChatGPT(applications):
+        case let .forceTerminateChatGPT(applications, _):
             return restartScope(applications) + "ChatGPT 在 10 秒内未退出。强制退出后将用当前代理重启，未保存的内容可能丢失。"
         case nil:
             return ""
@@ -477,12 +407,11 @@ private struct SidebarStatus: View {
     let running: Bool
     let sources: WakeSources
     let guardDetail: String
-    let showProtection: () -> Void
 
     var body: some View {
         let activity = taskActivity.snapshot
         let active = sources.active
-        let guarding = model.guardSettings.enabled
+        let guarding = model.preferences.guardSettings.enabled
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 Text("运行状态").font(.callout.weight(.semibold)).foregroundStyle(Color.supportingText)
@@ -497,16 +426,18 @@ private struct SidebarStatus: View {
             }
             .padding(.horizontal, 10).padding(.bottom, 3)
 
-            row("ChatGPT", clientStatus, active: running)
-                .padding(.horizontal, 10).help(model.installationSummary)
-            row("Codex", taskStatus(activity), active: activity.wakeState == .active)
-                .padding(.horizontal, 10).help(activity.summary + "\n" + activity.detail)
-            Button(action: showProtection) {
+            Button { model.selectedPage = .settings } label: {
+                row("ChatGPT", clientStatus, active: running)
+            }.buttonStyle(NavigationRowStyle()).help(model.installationSummary + "\n查看客户端与命令行")
+            Button { model.selectedPage = .monitor } label: {
+                row("Codex", taskStatus(activity), active: activity.wakeState == .active)
+            }.buttonStyle(NavigationRowStyle()).help(activity.summary + "\n" + activity.detail + "\n查看运行监控")
+            Button { model.selectedPage = .protection } label: {
                 row("系统保活", active == nil ? inactiveWakeStatus : "已生效", active: active != nil)
             }
             .buttonStyle(NavigationRowStyle())
             .help(active.map { "当前生效：" + $0 } ?? "查看保活设置")
-            Button(action: showProtection) {
+            Button { model.selectedPage = .protection } label: {
                 row("启动守护", guarding ? "已开启" : "已关闭", active: guarding)
             }
             .buttonStyle(NavigationRowStyle()).help(guardDetail)
@@ -542,6 +473,6 @@ private struct SidebarStatus: View {
 
     private var inactiveWakeStatus: String {
         if sources.paused { return "已暂停" }
-        return model.keepAwakeDuringTasks || model.keepAwakeOnPower || model.keepAwakeOnLidOpen ? "待命中" : "已关闭"
+        return model.preferences.keepAwakeDuringTasks || model.preferences.keepAwakeOnPower || model.preferences.keepAwakeOnLidOpen ? "待命中" : "已关闭"
     }
 }

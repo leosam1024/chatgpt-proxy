@@ -74,11 +74,7 @@ enum ConfigurationTransfer {
               !portable.proxyPort.isEmpty, portable.proxyPort.allSatisfy({ $0.isASCII && $0.isNumber }) else {
             throw ConfigurationTransferError.invalid("代理地址或端口无效")
         }
-        guard portable.bypassList.allSatisfy({ entry in
-            !entry.isEmpty && !entry.unicodeScalars.contains(where: {
-                CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) || ",;\"'=".unicodeScalars.contains($0)
-            })
-        }) else { throw ConfigurationTransferError.invalid("跳过代理规则包含空格、引号、等号或分隔符") }
+        guard portable.bypassList.allSatisfy(isValidBypassEntry) else { throw ConfigurationTransferError.invalid("跳过代理规则包含空格、引号、等号或分隔符") }
         if let controller = portable.launchGuardController, launchGuardControllerURL(controller) == nil {
             throw ConfigurationTransferError.invalid("Clash 控制地址必须为本机 HTTP 控制接口")
         }
@@ -131,12 +127,6 @@ enum ConfigurationTransfer {
         if let backupData, previousBackup != backupData { throw ProxySettingsFileError.changedExternally }
         // Restore the original bytes, including fields unknown to this version. Imports retain local extensions.
         let replacement = try backupData ?? settingsData(settings, preserving: current)
-        try writePrivateConfigurationData(current, to: backup, previous: previousBackup)
-        do {
-            try writePrivateConfigurationData(replacement, to: fileURL, previous: current)
-        } catch {
-            if let previousBackup { try writePrivateConfigurationData(previousBackup, to: backup, previous: current) }
-            throw error
-        }
+        try replaceWithPrivateBackup(replacement, at: fileURL, previous: current, backup: backup, previousBackup: previousBackup)
     }
 }

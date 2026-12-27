@@ -26,8 +26,8 @@ struct ExitIPView: View {
             resultRow("代理", report?.proxy, beforeQuery: model.installerProxyConfiguration.map(proxyEndpoint(for:)) ?? "代理设置无效")
             Divider()
             HStack {
-                Label(model.serviceCheckInterval == .manual ? "仅手动查询" : "随服务检测 · \(model.serviceCheckInterval.title)",
-                      systemImage: model.serviceCheckInterval == .manual ? "hand.tap" : "clock")
+                Label(model.preferences.serviceCheckMinutes == .manual ? "仅手动查询" : "随服务检测 · \(model.preferences.serviceCheckMinutes.title)",
+                      systemImage: model.preferences.serviceCheckMinutes == .manual ? "hand.tap" : "clock")
                     .font(.callout).foregroundStyle(Color.supportingText)
                 Spacer()
                 Button(report == nil ? "立即查询" : "重新查询") { manualQuery = true }
