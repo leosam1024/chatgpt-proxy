@@ -234,7 +234,7 @@ func runProbeTests() async throws {
     for code in [200, 401, 403, 503, 407] {
         let proxy = try LocalProbeProxy(status: code)
         defer { proxy.stop() }
-        let result = await probeHTTPService(host: "127.0.0.1", port: proxy.port, url: targetURL)
+        let result = await probeHTTPService(route: .proxy(host: "127.0.0.1", port: proxy.port), url: targetURL)
         try requireProbe(result.statusCode == code, "Expected HTTP \(code), received \(String(describing: result.statusCode))")
         try requireProbe(result.connectionEstablished, "An HTTP response proves the proxy TCP connection succeeded")
         try requireProbe(result.isReachable == (code != 407), "Incorrect reachability for HTTP \(code)")
@@ -246,7 +246,7 @@ func runProbeTests() async throws {
     for connectStatus in [407, 502, 200] {
         let proxy = try LocalProbeProxy(status: connectStatus)
         defer { proxy.stop() }
-        let result = await probeHTTPService(host: "127.0.0.1", port: proxy.port, url: "https://example.test/probe")
+        let result = await probeHTTPService(route: .proxy(host: "127.0.0.1", port: proxy.port), url: "https://example.test/probe")
         try requireProbe(proxy.request?.hasPrefix("CONNECT example.test:443 HTTP/") == true, "HTTPS regression must exercise CONNECT")
         try requireProbe(!result.isReachable && result.latencyMilliseconds == nil, "CONNECT responses alone must not prove target reachability")
         if connectStatus == 407 {
@@ -291,7 +291,7 @@ func runProbeTests() async throws {
         setenv("no_proxy", "*", 1)
         let proxy = try LocalProbeProxy(status: 200)
         defer { proxy.stop() }
-        let result = await probeHTTPService(host: "127.0.0.1", port: proxy.port, url: targetURL)
+        let result = await probeHTTPService(route: .proxy(host: "127.0.0.1", port: proxy.port), url: targetURL)
         try requireProbe(result.isReachable && proxy.request != nil, "NO_PROXY=* bypassed the explicitly selected proxy")
     }
 
@@ -320,7 +320,7 @@ func runProbeTests() async throws {
     do {
         let closedPort = try boundProbeSocket()
         defer { Darwin.close(closedPort.descriptor) }
-        let result = await probeHTTPService(host: "127.0.0.1", port: closedPort.port, url: targetURL)
+        let result = await probeHTTPService(route: .proxy(host: "127.0.0.1", port: closedPort.port), url: targetURL)
         try requireProbe(!result.isReachable && !result.connectionEstablished && result.statusCode == nil && result.failure != nil, "A non-listening port must fail with a diagnostic")
         let directResult = await probeHTTPService(route: .direct, url: "http://127.0.0.1:\(closedPort.port)/probe")
         try requireProbe(!directResult.isReachable && directResult.directPeerIP == nil && directResult.statusCode == nil && directResult.failure != nil && !directResult.summary.contains("代理"), "A failed direct request must report a target/timeout failure rather than a proxy: \(directResult.summary)")
@@ -329,7 +329,7 @@ func runProbeTests() async throws {
     do {
         let proxy = try LocalProbeProxy(status: nil)
         defer { proxy.stop() }
-        let pending = Task { await probeHTTPService(host: "127.0.0.1", port: proxy.port, url: targetURL) }
+        let pending = Task { await probeHTTPService(route: .proxy(host: "127.0.0.1", port: proxy.port), url: targetURL) }
         defer { pending.cancel() }
         try await waitForProxyRequest(proxy)
         let cancelledAt = ProcessInfo.processInfo.systemUptime

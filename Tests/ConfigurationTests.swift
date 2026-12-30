@@ -74,6 +74,10 @@ func runConfigurationTests() throws {
     let normalTOML = "model = \"example\"\n[model_providers.first]\nbase_url = \"https://first.example/v1\" # comment\n[model_providers.second]\nbase_url = 'https://second.example'\n"
     try check(providerEndpoint(in: normalTOML)?.url == "https://first.example/v1", "The first provider must win")
     try check(providerEndpoint(in: "model_provider = 'second'\n" + normalTOML) == ProviderEndpoint(name: "second", url: "https://second.example"), "Use active provider rather than table order")
+    let websocketTOML = normalTOML + "supports_websockets = true # Responses\n"
+    try check(providerEndpoint(in: "model_provider = 'second'\n" + websocketTOML)?.supportsWebSockets == true, "Read WebSocket capability from the selected provider")
+    try check(providerEndpoint(in: websocketTOML)?.supportsWebSockets == false, "An inactive provider must not enable WebSockets")
+    try check(providerEndpoint(in: "[model_providers.first]\nsupports_websockets=true\nbase_url='https://first.example/v1'\n")?.supportsWebSockets == true, "Capability can precede base_url")
     try check(providerEndpoint(in: "model_provider = 'missing'\n" + normalTOML) == nil, "Never probe a stale inactive provider")
     let multilineTOML = "note = '''\n[model_providers.fake]\nbase_url = \"https://wrong.example\"\n'''\n" + normalTOML
     try check(providerEndpoint(in: multilineTOML)?.url == "https://first.example/v1", "Table-looking text in a multiline string must be ignored")

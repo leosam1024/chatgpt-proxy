@@ -1,5 +1,11 @@
 import Foundation
 
+private extension TaskActivityReader {
+    func sampleFiles(listing: String, starts: [Int32: Date], cliPIDs: Set<Int32> = []) throws -> TaskActivitySample {
+        try sampleFiles(logs: taskActivityLogs(listing: listing, serverStarts: starts), starts: starts, cliPIDs: cliPIDs)
+    }
+}
+
 func runTaskActivityTests() throws {
     func require(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
         guard try condition() else { throw NSError(domain: "TaskActivityTests", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
@@ -138,11 +144,13 @@ func runTaskActivityTests() throws {
     let hidden = sessions.appendingPathComponent("temporarily-unavailable")
     try FileManager.default.moveItem(at: closedLog, to: hidden)
     try require(try incremental.sampleFiles(listing: changedOwner, starts: [21: start]).state == .unknown, "A missing file cannot prove completion")
+    try require(!incremental.hasChangedLog([closedLog.path]), "An unchanged unreadable file must not repeatedly schedule work")
     let finalWriter = try FileHandle(forWritingTo: hidden)
     try finalWriter.seekToEnd()
     try finalWriter.write(contentsOf: Data(line("task_complete", id: "turn-c").utf8))
     try finalWriter.close()
     try FileManager.default.moveItem(at: hidden, to: closedLog)
+    try require(incremental.hasChangedLog([closedLog.path]), "Fallback polling must detect recovery from unreadability")
     try require(try incremental.sampleFiles(listing: "", starts: [21: start]).state == .finished, "Recover the matching completion after a transient read failure and closure")
 
     let uncertainReader = TaskActivityReader()
@@ -189,6 +197,9 @@ func runTaskActivityTests() throws {
     let mixedListing = cliListing + "p20\nn\(desktopLog.path)\n"
     let mixed = try cliReader.sampleFiles(listing: mixedListing, starts: [20: start, 40: start], cliPIDs: [40])
     try require(mixed.activeCount == 2 && mixed.cliActiveCount == 1 && mixed.runningTurns == ["desktop-turn", "cli-turn-b"], "Desktop and CLI tasks aggregate without double counting")
+    try require(mixed.waitOwners[desktopLog.path] == CodexWaitOwner(pid: 20, started: start, shared: false), "Separate processes do not share upload counters")
+    let sameProcess = try TaskActivityReader().sampleFiles(listing: "p20\nn\(cliLog.path)\nn\(desktopLog.path)\n", starts: [20: start])
+    try require(sameProcess.waitOwners.count == 2 && sameProcess.waitOwners.values.allSatisfy(\.shared), "Parallel turns on one process must not claim its rate as their own")
     try Data((line("task_started", id: "desktop-turn") + line("task_complete", id: "desktop-turn")).utf8).write(to: desktopLog)
     let desktopDone = try cliReader.sampleFiles(listing: mixedListing, starts: [20: start, 40: start], cliPIDs: [40])
     try require(desktopDone.state == .active && desktopDone.cliActiveCount == 1 && desktopDone.runningTurns == ["cli-turn-b"] && desktopDone.activeServers == cliActive.activeServers, "Desktop completion must not release a still-running CLI task")
@@ -196,6 +207,51 @@ func runTaskActivityTests() throws {
     try require(cliExited.activeCount == 0 && cliExited.liveServers.count == 1, "Exited CLI owners must not leave stale running tasks")
     let reused = try cliReader.sampleFiles(listing: cliListing, starts: [40: newerStart], cliPIDs: [40])
     try require(reused.activeCount == 0, "Reused CLI PID or resumed old log cannot inherit an earlier unfinished task")
+    let resumeLog = sessions.appendingPathComponent("rollout-resume.jsonl")
+    let resumeReader = TaskActivityReader()
+    let resumeListing = "p20\nn\(resumeLog.path)\n"
+    try Data((line("task_started") + line("task_complete")).utf8).write(to: resumeLog)
+    let finished = try resumeReader.sampleFiles(listing: resumeListing, starts: [20: start])
+    try require(finished.activeLogs.isEmpty && finished.logPaths.contains(resumeLog.path), "Finished logs remain discoverable without a per-file watcher")
+    try require(!resumeReader.hasChangedLog([resumeLog.path]), "Duplicate file events must not schedule another unchanged sample")
+    let resumeWriter = try FileHandle(forWritingTo: resumeLog)
+    defer { try? resumeWriter.close() }
+    try resumeWriter.seekToEnd()
+    try resumeWriter.write(contentsOf: Data(line("task_started", id: "resumed-turn").utf8))
+    try require(resumeReader.hasChangedLog([resumeLog.path]), "Detect resumed writes even when Codex holds its writer open")
+    let resumedSample = try resumeReader.sampleFiles(listing: resumeListing, starts: [20: start])
+    try require(resumedSample.runningTurns == ["resumed-turn"] && Set(resumedSample.activeLogs.keys) == [resumeLog.path], "Resumed tasks reacquire active watching and wake ownership")
+    try require(!resumeReader.hasChangedLog([resumeLog.path]), "A duplicate file event is consumed once")
+    try resumeWriter.write(contentsOf: Data(line("task_complete", id: "resumed-turn").utf8))
+    let resumedDone = try resumeReader.sampleFiles(listing: resumeListing, starts: [20: start])
+    try require(resumedDone.activeLogs.isEmpty && resumedDone.state == .finished && resumedDone.changedLogs == [resumeLog.path], "Finishing releases the watcher without omitting the last metrics update")
+    let alignedLog = sessions.appendingPathComponent("rollout-aligned.jsonl")
+    let alignedListing = "p20\nn\(alignedLog.path)\n"
+    let alignedReader = TaskActivityReader()
+    let oldStart = line("task_started", id: "turn-a")
+    let newStart = line("task_started", id: "turn-b")
+    try require(oldStart.utf8.count == newStart.utf8.count, "Aligned rewrite fixture preserves the first record length")
+    try Data(oldStart.utf8).write(to: alignedLog)
+    _ = try alignedReader.sampleFiles(listing: alignedListing, starts: [20: start])
+    let alignedWriter = try FileHandle(forWritingTo: alignedLog)
+    try alignedWriter.truncate(atOffset: 0)
+    try alignedWriter.write(contentsOf: Data((newStart + line("token_count")).utf8))
+    try alignedWriter.close()
+    let aligned = try alignedReader.sampleFiles(listing: alignedListing, starts: [20: start])
+    try require(aligned.runningTurns == ["turn-b"], "Boundary-aligned same-inode rewrites must restore the new task instead of keeping the old one")
+    let closedAligned = TaskActivityReader()
+    let oldPadded = String(oldStart.dropLast()) + " \n"
+    let completion = line("task_complete", id: "turn-a")
+    try require(oldPadded.utf8.count == completion.utf8.count, "Closed rewrite fixture preserves its cursor boundary")
+    try Data(oldPadded.utf8).write(to: alignedLog)
+    _ = try closedAligned.sampleFiles(listing: alignedListing, starts: [20: start])
+    let closedAlignedWriter = try FileHandle(forWritingTo: alignedLog)
+    try closedAlignedWriter.truncate(atOffset: 0)
+    try closedAlignedWriter.write(contentsOf: Data((completion + newStart).utf8))
+    try closedAlignedWriter.close()
+    let closedReplacement = try closedAligned.sampleFiles(listing: "", starts: [20: start])
+    try require(closedReplacement.state == .finished && closedReplacement.runningTurns.isEmpty,
+                "A rewritten closed log can resolve its old task without claiming a new task's ownership")
     let idleCadence = MonitorCadence(lightweight: true, active: false, hasLogs: false, displaysSpeed: true)
     let hiddenCadence = MonitorCadence(lightweight: true, active: true, hasLogs: true, displaysSpeed: false)
     let liveCadence = MonitorCadence(lightweight: true, active: true, hasLogs: true, displaysSpeed: true)
@@ -203,6 +259,8 @@ func runTaskActivityTests() throws {
                 "Idle monitoring without files only needs the low-frequency process timer")
     try require(hiddenCadence.logInterval == 2 && hiddenCadence.processInterval == 30 && !hiddenCadence.ticksSpeed && liveCadence.ticksSpeed,
                 "Hiding throughput stops only the speed clock, not task detection")
+    let fallback = MonitorCadence(lightweight: true, active: false, hasLogs: true, displaysSpeed: false)
+    try require(fallback.logInterval == 5, "Idle open logs retain lightweight checks for resumed tasks")
     let normal = MonitorCadence(lightweight: false, active: false, hasLogs: true, displaysSpeed: false)
     try require(normal.logInterval == 2 && normal.processInterval == 30, "Disabling light monitoring restores normal cadence")
 
@@ -211,8 +269,8 @@ func runTaskActivityTests() throws {
                                phase: .tool, outputTokensPerSecond: nil, speedEstimated: false, lastEventAt: nil, warning: nil,
                                turnID: "cli-turn-b", attention: .approval)
     var running = TaskActivitySnapshot(kind: .active, summary: "", detail: "", observedAt: nil, wakeState: .active, runningTurns: ["other"])
-    func notice(_ prompts: Bool = true, _ failures: Bool = true) -> String? {
-        attention.receive(tasks: [task], activity: running, prompts: prompts, failures: failures)
+    func notice(_ prompts: Bool = true, _ failures: Bool = true, inactivity: Bool = false) -> String? {
+        attention.receive(tasks: [task], activity: running, prompts: prompts, failures: failures, inactivity: inactivity)
     }
     try require(notice() == nil, "Historical events cannot trigger notifications")
     running.runningTurns = mixed.runningTurns
@@ -233,5 +291,18 @@ func runTaskActivityTests() throws {
     _ = notice()
     task.consecutiveToolFailures = 3
     try require(notice() != nil, "Recovery rearms the alert")
+    task.phase = .waiting
+    task.consecutiveToolFailures = 0
+    task.title = "private-title"
+    task.turn = CodexTurnMetric(startedAt: start, elapsedSeconds: 190)
+    task.phaseStartedAt = start
+    task.lastEventAt = start
+    try require(notice() == nil, "Quiet periods never opt the user into a notification")
+    try require(notice(inactivity: true) == "1 项任务：已连续 3 分钟无新记录" && notice(inactivity: true) == nil,
+                "A quiet episode notifies once without sharing the task title")
+    task.lastEventAt = start.addingTimeInterval(190)
+    try require(notice(inactivity: true) == nil, "New progress clears a quiet alert")
+    task.turn?.elapsedSeconds = 380
+    try require(notice(inactivity: true) != nil, "A later quiet episode can notify again")
     print("Task activity tests passed")
 }
